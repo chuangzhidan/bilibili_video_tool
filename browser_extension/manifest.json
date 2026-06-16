@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "网络视频本地处理台助手",
+  "description": "把当前网页链接发送到本地网络视频下载与转写工具。",
+  "version": "0.1.0",
+  "permissions": ["tabs"],
+  "host_permissions": ["http://127.0.0.1:8765/*", "http://localhost:8765/*"],
+  "action": {
+    "default_title": "发送到本地处理台",
+    "default_popup": "popup.html"
+  }
+}

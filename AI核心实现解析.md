@@ -1,0 +1,408 @@
+# 视频下载转写工具 —— AI 核心实现解析
+
+> 面向 AI 初学者，用最直白的语言解释项目中用到的 AI 技术。
+
+---
+
+## 一、整体架构（一句话版）
+
+```
+浏览器 ──HTTP请求──▶ Python HTTP 服务器 (app.py:8765端口)
+                           │
+                ┌──────────┴──────────┐
+                ▼                     ▼
+          视频下载模块            语音转写模块
+          (yt-dlp/ffmpeg)   (VAD + SenseVoice + 可选说话人分离)
+                │                     │
+                ▼                     ▼
+          downloads/          与视频同目录的文字文件
+          (视频文件)          (.txt/.srt/.docx/.pdf …)
+```
+
+所有代码都在一个文件 `app.py`（约 3000 行）里：HTTP 服务器 + 下载逻辑 + AI 转写，一把梭。
+
+> 说明：转写产物默认与视频文件保存在**同一目录**（下载的进 `downloads/`、本地上传的进 `uploads/`、批量进各自批次文件夹），文件名与视频同名。早期版本统一写在 `transcripts/`。
+
+
+---
+
+## 二、AI 模块一：语音活动检测（VAD）
+
+### 它解决什么问题？
+
+一段 10 分钟的视频，可能只有 3 分钟是人在说话，其余是背景音乐或静音。如果把全部音频都丢给语音识别模型，不仅浪费时间，还会产生大量乱码（模型试图"识别"噪音）。
+
+**VAD（Voice Activity Detection）** 的作用就是：**找出音频中哪些时间段有人在说话**。
+
+### 用了什么模型？
+
+**Silero VAD** —— 一个只有 2.2MB 的超轻量模型（ONNX 格式），专门干一件事：判断当前这一小段音频是"语音"还是"非语音"。
+
+### 核心代码解读
+
+```python
+# 文件: app.py 第 150-190 行
+
+def _vad_segment_audio(audio_float32, sample_rate=16000):
+    """输入: 整段音频的浮点数组
+       输出: [(0.3, 9.7), (10.6, 28.1), ...] 每个元组是一段语音的起止秒数"""
+
+    # 1. 创建 VAD 检测器
+    config = sherpa_onnx.VadModelConfig(
+        silero_vad=sherpa_onnx.SileroVadModelConfig(
+            model="models/silero_vad.onnx",   # 模型文件路径
+            min_silence_duration=0.5,          # 静音超过 0.5 秒才算"说完了"
+            min_speech_duration=0.25,          # 语音至少 0.25 秒才算"在说话"
+            max_speech_duration=30,            # 单段语音最长 30 秒（防止一直不断）
+            threshold=0.4,                     # 置信度阈值，越低越灵敏
+        ),
+    )
+    vad = sherpa_onnx.VoiceActivityDetector(config)
+
+    # 2. 每 512 个采样点（约 32 毫秒）喂给模型判断一次
+    window = 512
+    while idx + window <= len(audio_float32):
+        vad.accept_waveform(audio_float32[idx:idx + window])
+
+        # 模型返回: 这 32ms 是语音吗？
+        if vad.is_speech_detected() and speech_start is None:
+            speech_start = t      # 语音开始了！记录起点
+        elif not vad.is_speech_detected() and speech_start is not None:
+            segments.append(...)  # 语音结束了！记录这一段
+            speech_start = None
+
+    # 3. 合并间隔太短的段落（< 0.5 秒的停顿不算断句）
+    for s in segments:
+        if merged and s[0] - merged[-1][1] < 0.5:
+            merged[-1] = (merged[-1][0], s[1])  # 合并到上一段
+
+    return merged
+```
+
+### 关键概念
+
+| 概念 | 解释 |
+|------|------|
+| **采样率 16kHz** | 每秒 16000 个数字来表示声音波形，语音识别的标准采样率 |
+| **窗口 512 采样** | 每次取约 32ms 的音频片段给模型判断，像"滑动窗口"一样逐帧扫描 |
+| **ONNX 格式** | 一种通用的模型文件格式，不依赖 PyTorch/TensorFlow，CPU 就能跑 |
+| **阈值 0.4** | 模型输出 0~1 的概率，> 0.4 就认为是语音。调低会更灵敏（但可能误检噪音） |
+
+
+---
+
+## 三、AI 模块二：语音识别（ASR）
+
+### 它解决什么问题？
+
+把人说的话变成文字。本项目支持多个引擎，**默认使用阿里 SenseVoice**。
+
+### 用了什么模型？
+
+**SenseVoice-Small**（阿里通义实验室），约 230MB（int8 量化版）。特点：
+- 中文识别非常准
+- **自带标点符号**（不需要额外的标点恢复模型）
+- CPU 上就很快（17 倍实时 = 1 分钟音频约 3.5 秒处理完）
+- 支持中/英/日/韩/粤语
+
+### 核心代码解读
+
+```python
+# 文件: app.py 第 131-147 行 —— 加载模型
+
+def get_sensevoice_recognizer(language="zh"):
+    recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+        model="models/sense-voice-small/model.int8.onnx",  # 量化模型
+        tokens="models/sense-voice-small/tokens.txt",       # 词汇表
+        language="zh",    # 指定语言
+        use_itn=True,     # 启用逆文本正则化（把"一百二十三"→"123"）
+        num_threads=4,    # 用几个 CPU 核心
+    )
+    return recognizer
+```
+
+```python
+# 文件: app.py 第 1437-1475 行 —— 转写主循环
+
+# VAD 切好的每一段语音，逐段送入识别
+for seg_start, seg_end in speech_regions:
+    # 取出这一段的音频数据
+    chunk_audio = audio_float32[s_idx:e_idx]
+
+    # 创建识别流，喂入音频
+    stream = recognizer.create_stream()
+    stream.accept_waveform(16000, chunk_audio)
+
+    # 执行识别（加锁防止多线程冲突）
+    with ASR_INFERENCE_LOCK:
+        recognizer.decode_stream(stream)
+
+    # 拿到文字结果
+    text = stream.result.text.strip()
+    # → "我闻着冰箱来到了街中央，看街边都是货郎，我寻一对吉祥。"
+```
+
+### 关键概念
+
+| 概念 | 解释 |
+|------|------|
+| **离线识别 (Offline)** | 模型在本地运行，不联网，数据不出本机 |
+| **int8 量化** | 把模型参数从 32 位浮点压缩到 8 位整数，体积和速度提升 4 倍，精度损失很小 |
+| **tokens.txt** | 模型的"词汇表"，每行一个字/词/符号，模型输出的数字要通过它翻译成文字 |
+| **ITN (逆文本正则化)** | 把口语化的数字/日期变成书面形式，如"二零二四年"→"2024年" |
+| **线程锁 (Lock)** | 多个任务同时转写时，模型推理不能并行，用锁排队，防止内存冲突 |
+
+
+---
+
+## 四、AI 模块三：说话人分离（Speaker Diarization）
+
+### 它解决什么问题？
+
+VAD + SenseVoice 只能把声音转成文字，但**不知道"这句话是谁说的"**。一段双人对话转出来是一整片连续文字，分不清主持人和嘉宾。
+
+**说话人分离（Speaker Diarization）** 回答的是 "who spoke when"：**判断每段语音是谁说的**，再给文字打上"说话人1 / 说话人2"标签。
+
+### 用了什么模型？（两个模型配合）
+
+| 模型 | 大小 | 作用 |
+|------|------|------|
+| pyannote-segmentation-3.0 | ~6MB | **分割**：判断每个时刻有没有人说话、是否多人重叠，切出一个个说话小片段 |
+| 3D-Speaker campplus（中文） | ~27MB | **声纹嵌入**：把每个小片段的音色转成一串向量（声纹） |
+
+工作流程：分割模型切片 → 嵌入模型给每片提取声纹向量 → **聚类**（声纹相近的归为同一个人）。两个模型都是 ONNX，由 sherpa-onnx 运行，**全离线、无需账号 token**。首次启用时自动从 GitHub 下载（约 33MB），之后本地缓存。
+
+### 核心代码解读
+
+```python
+# app.py: get_diarization() —— 构建分离器（按说话人数缓存）
+config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
+    segmentation=...(pyannote=...(model="segmentation/model.onnx")),  # 分割模型
+    embedding=...(model="embedding/campplus_zh.onnx"),                # 声纹模型
+    clustering=sherpa_onnx.FastClusteringConfig(
+        num_clusters=-1,   # -1 = 自动判定人数；填正数则锁定为指定人数
+        threshold=0.7,     # 自动模式下声纹距离阈值（越大越不易把同一人误分成多人）
+    ),
+)
+sd = sherpa_onnx.OfflineSpeakerDiarization(config)
+```
+
+```python
+# app.py: diarize_samples() —— 对已加载的音频跑一次分离，得到说话人时间轴
+result = sd.process(audio_float32)        # 一次性处理整段 16k 单声道音频
+timeline = [(s.start, s.end, s.speaker) for s in result.sort_by_start_time()]
+# → [(0.5, 2.1, 0), (2.3, 60.0, 1), ...]   speaker 是整型编号（0,1,2…）
+```
+
+**关键设计：让每个识别片段只含一个说话人。** 早期做法是"每个 VAD 段整体归一个说话人"，但一个 VAD 段（最长 30 秒）里若发生说话人切换，整段就会被算给一个人——前缀里就混进了两个人的话。现在改为**先得到说话人时间轴，再把每个 VAD 段按说话人轮次细分**：
+
+```python
+# app.py: split_region_by_speaker() —— 把一个 VAD 语音段按说话人切成若干单一说话人的子段
+#   以固定步长采样"此刻是谁"，连续相同则合并；过短(<0.8s)的抖动并入相邻段
+for seg_start, seg_end in speech_regions:
+    asr_units.extend(split_region_by_speaker(seg_start, seg_end, timeline))
+# 再对每个单一说话人的子段单独跑 SenseVoice → 文字与说话人一一对应
+```
+
+> 其它引擎（faster-whisper / openai-whisper）不在识别时切分，而是事后用 `assign_speakers()` 把每个文字段按"时间重叠最多的说话人"归属（无重叠取最近）。
+>
+> 最后 `segments_to_paragraphs()` 在段首加"说话人N："，并在说话人切换处自动分段。
+
+### 设计要点
+
+| 要点 | 说明 |
+|------|------|
+| **可选** | 仅当前端勾选"区分说话人"才运行；关闭时输出与旧版完全一致 |
+| **按轮次切分** | SenseVoice 分支先分离、再按说话人把 VAD 段细分，保证每段单一说话人 |
+| **引擎无关兜底** | 其它引擎走 ffmpeg 抽音频 + 事后 `assign_speakers()` 归属 |
+| **优雅降级** | 模型缺失/下载失败 → 只记日志并跳过，转写照常完成，绝不报错 |
+| **人数** | 留空自动判定；知道几人可手动指定（更稳） |
+| **标签格式** | `说话人N：`（N = 内部编号 + 1），由单一 `speaker_label()` 产生 |
+
+### 实测效果与局限
+
+清晰的双人连麦/采访效果不错：
+
+```
+说话人2：……我先说一下基本盘，我是31岁……（嘉宾自述）
+说话人3：啥叫唯一可以不要的是忠诚啊？（主持人反问，已被正确拆出来）
+```
+
+但要诚实说明**模型本身有能力边界**：快节奏、音色相近、还互相抢话的对话，自动模式可能把同一个人判成多个"说话人"（过度聚类），强制指定人数又可能塌缩成一个人。这是 pyannote/campplus 模型的天花板，不是参数能完全修好的。
+
+**用好它的建议**：清晰双人场景效果最佳；知道几个人就在"说话人数"里填；嘈杂/抢话场景当辅助参考即可。
+
+
+---
+
+## 五、完整转写流程
+
+```
+用户点击"转写"
+      │
+      ▼
+┌─────────────────────────────────────────────┐
+│ 1. ffmpeg 提取音频                            │
+│    视频 → 16kHz 单声道 WAV 文件                │
+│    ffmpeg -i video.mp4 -ar 16000 -ac 1 out.wav │
+└─────────────┬───────────────────────────────┘
+              ▼
+┌─────────────────────────────────────────────┐
+│ 2. VAD 语音检测（如果 silero_vad.onnx 存在）    │
+│    输入: 完整音频数组                           │
+│    输出: [(0.3, 9.7), (10.6, 28.1), ...]      │
+│    每个元组 = 一段有人说话的起止时间              │
+│                                               │
+│    如果 VAD 不可用 → 退化为每 30 秒切一段        │
+└─────────────┬───────────────────────────────┘
+              ▼
+┌─────────────────────────────────────────────┐
+│ 3. SenseVoice 逐段识别（勾选分离时按说话人切分）│
+│    未分离：每个 VAD 段 → 一段带标点的文字        │
+│    已分离：先得时间轴，VAD 段再按说话人轮次细分， │
+│            每个单一说话人子段单独识别            │
+│    结果: [{start, end, text[, speaker]}]       │
+└─────────────┬───────────────────────────────┘
+              ▼
+┌─────────────────────────────────────────────┐
+│ 3.5 说话人分离（可选，勾选"区分说话人"才运行）   │
+│    SenseVoice：已在第3步按说话人切分并打标       │
+│    其它引擎：diarize_audio()+assign_speakers()  │
+│            事后按时间重叠归属                    │
+│    → [{start, end, text, speaker: 1}]         │
+│    （未勾选时整步跳过，结果与旧版一致）           │
+└─────────────┬───────────────────────────────┘
+              ▼
+┌─────────────────────────────────────────────┐
+│ 4. 格式化输出（与视频同目录，文件名与视频同名）  │
+│    segments_to_paragraphs(): 按时间间隔/说话人  │
+│      切换分段，段首可加"说话人N："              │
+│    → .txt (带时间戳)                          │
+│    → .srt (字幕文件)                          │
+│    → _plain.txt (纯文字，分段换行)             │
+│    → .md / .docx / .pdf（docx 可选字体/字号）  │
+└─────────────────────────────────────────────┘
+```
+
+
+---
+
+## 六、sherpa-onnx 是什么？
+
+sherpa-onnx 是 [新一代 Kaldi](https://github.com/k2-fsa/sherpa-onnx) 项目的推理框架，专门用来**跑语音相关的 ONNX 模型**。
+
+你可以把它理解为一个"模型运行器"：
+
+```
+模型文件 (.onnx)  ──┐
+                    ├──▶ sherpa-onnx ──▶ 文字结果
+音频数据           ──┘
+```
+
+它不训练模型，只负责高效地运行别人训练好的模型。支持的模型包括：
+- **SenseVoice**（阿里，本项目在用）
+- **Whisper**（OpenAI）
+- **Silero VAD**（语音检测，本项目在用）
+- Paraformer、Zipformer 等
+
+**为什么不直接用 PyTorch？** 因为 sherpa-onnx 更轻量（不依赖 PyTorch/TensorFlow），启动更快，CPU 推理速度更好。
+
+
+---
+
+## 七、模型文件说明
+
+```
+models/
+├── sense-voice-small/
+│   ├── model.int8.onnx        # SenseVoice 语音识别模型 (~230MB)
+│   └── tokens.txt             # 词汇表（约 6000+ 字/词/符号）
+├── silero_vad.onnx            # Silero VAD 语音检测模型 (2.2MB)
+└── speaker-diarization/       # 说话人分离（首次启用时自动下载）
+    ├── segmentation/model.onnx    # pyannote 分割模型 (~6MB)
+    └── embedding/campplus_zh.onnx # 3D-Speaker 中文声纹模型 (~27MB)
+```
+
+| 模型 | 大小 | 作用 | 来源 |
+|------|------|------|------|
+| SenseVoice-Small | 230MB | 语音→文字 | 阿里通义实验室 |
+| Silero VAD | 2.2MB | 检测语音段落 | Silero Team (GitHub) |
+| pyannote-segmentation-3.0 | ~6MB | 说话人分割 | k2-fsa/sherpa-onnx releases |
+| 3D-Speaker campplus（中文） | ~27MB | 说话人声纹嵌入 | k2-fsa/sherpa-onnx releases |
+
+> 说话人分离的两个模型仅在前端勾选"区分说话人"且本地缺失时，才会自动从 GitHub 下载（约 33MB），之后离线使用。
+
+
+---
+
+## 八、引擎优先级
+
+项目支持多个语音识别引擎，按优先级尝试：
+
+```python
+# app.py 第 111 行
+def whisper_engine():
+    return os.environ.get("WHISPER_ENGINE", "sensevoice")
+```
+
+```
+sensevoice  ──▶  SenseVoice (本地 ONNX，默认，最快最准)
+     ↓ 失败
+faster-whisper ──▶  Faster-Whisper (CTranslate2 加速版 Whisper)
+     ↓ 失败
+openai-whisper ──▶  原版 OpenAI Whisper (PyTorch，最慢)
+     ↓ 显式指定
+mlx-whisper ──▶  MLX Whisper (Apple Silicon 加速，需联网下载模型)
+```
+
+
+---
+
+## 九、为什么 VAD 这么重要？
+
+**没有 VAD（之前的做法）：**
+```
+音频: [----说话----][---静音---][---音乐---][----说话----][---静音---]
+切割: |<--- 30秒 --->|<--- 30秒 --->|<--- 30秒 --->|
+```
+- 30 秒一刀切，可能把一句话从中间切断
+- 静音和音乐部分也送去识别 → 产生乱码
+- 时间戳不准确（只知道在第几个 30 秒里）
+
+**有了 VAD（现在的做法）：**
+```
+音频: [----说话----][---静音---][---音乐---][----说话----][---静音---]
+切割: |<--段落1--->|           跳过        |<--段落2--->|
+```
+- 精确到每段语音的起止时间
+- 静音和音乐自动跳过
+- 一句话完整送入识别 → 标点符号自然产生
+- 时间戳精确到 0.03 秒级别
+
+
+---
+
+## 十、常见问题
+
+**Q: 模型在哪下载的？**
+- SenseVoice: 从 [ModelScope](https://modelscope.cn) 或 [HuggingFace镜像](https://hf-mirror.com) 下载
+- Silero VAD: 从 [GitHub](https://github.com/snakers4/silero-vad) 下载
+- 说话人分离（分割 + 声纹）: 首次启用时由程序自动从 [k2-fsa/sherpa-onnx releases](https://github.com/k2-fsa/sherpa-onnx/releases) 下载（约 33MB）
+
+**Q: 需要 GPU 吗？**
+不需要。所有模型都是 ONNX 格式，在 CPU 上就很快。SenseVoice 在 CPU 上约 17 倍实时速度。
+
+**Q: 识别准确率怎么样？**
+SenseVoice-Small 在中文上的准确率与 OpenAI Whisper-large-v3 持平或更优，但速度快 170 倍。
+
+**Q: 能识别英语/日语吗？**
+可以。通过前端选择语言参数即可（zh/en/ja/ko）。
+
+**Q: "区分说话人"准吗？怎么用？**
+基于声纹聚类，对清晰的双人/多人对话效果不错；背景嘈杂、音色相近或频繁抢话时可能出错。用法：转写模式下勾选"区分说话人"，知道几个人就在"说话人数"里填、不确定就留空自动判定。输出会在每段前加"说话人N："。
+
+**Q: 界面上的"模型"下拉框（small/medium…）有用吗？**
+默认引擎是 SenseVoice，它是单一固定模型，**该下拉框对它不生效**。只有显式切换到 Whisper 系引擎（faster-whisper / mlx-whisper）时，模型大小才起作用。
+
+**Q: 转写文件保存在哪？**
+与源视频**同一目录、同名**：下载的视频在 `downloads/`、本地上传在 `uploads/`、批量在各自批次文件夹。

@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>网络视频本地处理台</title>
+    <link rel="stylesheet" href="/static/styles.css?v=10" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <section class="workspace" aria-labelledby="app-title">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow">Local Video Toolkit</p>
+            <h1 id="app-title">网络视频本地处理台</h1>
+          </div>
+          <div class="env-pill" id="envSummary">检查环境中</div>
+        </header>
+
+        <div class="layout-grid">
+          <form class="control-panel" id="jobForm">
+            <div class="segmented" role="radiogroup" aria-label="处理方式">
+              <label>
+                <input type="radio" name="mode" value="download" checked />
+                <span>仅下载</span>
+              </label>
+              <label>
+                <input type="radio" name="mode" value="transcribe" />
+                <span>下载后转文字</span>
+              </label>
+              <label>
+                <input type="radio" name="mode" value="local" />
+                <span>本地文件转文字</span>
+              </label>
+              <label>
+                <input type="radio" name="mode" value="cover-video" />
+                <span>音频封面成视频</span>
+              </label>
+            </div>
+
+            <label class="field wide remote-only">
+              <span>视频链接 / UP主主页 / UP主名称</span>
+              <input id="url" name="url" type="text" placeholder="视频/合集/UP主主页链接，或直接输入 UP主名称" />
+            </label>
+
+            <label class="field wide local-only" hidden>
+              <span>选择视频/音频文件</span>
+              <input id="localFile" type="file" multiple accept="video/*,audio/*,.mp4,.mkv,.webm,.mov,.mp3,.m4a,.wav,.aac,.flac" />
+            </label>
+
+            <label class="field wide local-only" hidden>
+              <span>导入文件夹</span>
+              <input id="localFolder" type="file" webkitdirectory multiple accept="video/*,audio/*,.mp4,.mkv,.webm,.mov,.mp3,.m4a,.wav,.aac,.flac" />
+            </label>
+
+            <label class="field wide compose-only" hidden>
+              <span>选择音频文件</span>
+              <input id="audioFile" type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.flac,.ogg,.opus,.wma,.aiff,.aif" />
+            </label>
+
+            <label class="field wide compose-only" hidden>
+              <span>选择封面图片</span>
+              <input id="coverFile" type="file" accept="image/*,.jpg,.jpeg,.png,.webp,.bmp" />
+            </label>
+
+            <label class="field wide compose-only" hidden>
+              <span>视频文件名（可选）</span>
+              <input id="outputTitle" type="text" placeholder="默认使用音频文件名" />
+            </label>
+
+            <div class="option-grid">
+              <label class="field download-only">
+                <span>清晰度</span>
+                <select id="quality" name="quality">
+                  <option value="best">最佳</option>
+                  <option value="1080">1080p 内</option>
+                  <option value="720">720p 内</option>
+                  <option value="480">480p 内</option>
+                </select>
+              </label>
+
+              <label class="field download-only">
+                <span>浏览器 Cookie</span>
+                <select id="cookiesBrowser" name="cookiesBrowser">
+                  <option value="chrome" selected>Chrome（默认，B站需要）</option>
+                  <option value="none">不读取</option>
+                  <option value="edge">Edge</option>
+                  <option value="safari">Safari</option>
+                  <option value="firefox">Firefox</option>
+                </select>
+              </label>
+
+              <label class="field transcribe-only">
+                <span>模型</span>
+                <select id="modelSize" name="modelSize">
+                  <option value="tiny">tiny（最快，质量低）</option>
+                  <option value="base">base</option>
+                  <option value="small" selected>small（推荐，速度/质量均衡）</option>
+                  <option value="medium">medium</option>
+                  <option value="large-v3">large-v3（最准，最慢）</option>
+                  <option value="turbo">turbo（大模型精度，比 large-v3 快）</option>
+                </select>
+              </label>
+
+              <label class="field transcribe-only">
+                <span>语言</span>
+                <select id="language" name="language">
+                  <option value="">自动检测</option>
+                  <option value="zh" selected>中文（推荐）</option>
+                  <option value="en">英文</option>
+                  <option value="ja">日文</option>
+                  <option value="ko">韩文</option>
+                </select>
+              </label>
+
+              <label class="field compose-only" hidden>
+                <span>视频尺寸</span>
+                <select id="resolution" name="resolution">
+                  <option value="1080" selected>横屏 1080p</option>
+                  <option value="720">横屏 720p</option>
+                  <option value="square">方形 1080 × 1080</option>
+                </select>
+              </label>
+
+              <fieldset class="format-field transcribe-only">
+                <legend>输出格式</legend>
+                <label><input type="checkbox" name="outputFormat" value="timestamp" />带时间戳 TXT</label>
+                <label><input type="checkbox" name="outputFormat" value="plain" checked />纯文本 TXT</label>
+                <label><input type="checkbox" name="outputFormat" value="srt" />SRT</label>
+                <label><input type="checkbox" name="outputFormat" value="md" />Markdown</label>
+                <label><input type="checkbox" name="outputFormat" value="docx" checked />Word</label>
+                <label><input type="checkbox" name="outputFormat" value="pdf" />PDF</label>
+              </fieldset>
+
+              <label class="field transcribe-only">
+                <span>Word 字体</span>
+                <select id="docxFont" name="docxFont">
+                  <option value="Songti SC" selected>宋体（默认）</option>
+                  <option value="方正仿宋_GBK">方正仿宋_GBK</option>
+                  <option value="Heiti SC">黑体</option>
+                  <option value="Kaiti SC">楷体</option>
+                </select>
+              </label>
+
+              <label class="field transcribe-only">
+                <span>Word 字号</span>
+                <select id="docxFontSize" name="docxFontSize">
+                  <option value="五号">五号</option>
+                  <option value="小四" selected>小四（默认）</option>
+                  <option value="四号">四号</option>
+                </select>
+              </label>
+
+              <label class="field transcribe-only checkbox-field">
+                <span><input type="checkbox" id="diarize" name="diarize" />区分说话人（实验）</span>
+              </label>
+
+              <label class="field transcribe-only">
+                <span>说话人数（留空自动）</span>
+                <input id="numSpeakers" name="numSpeakers" type="number" min="1" max="20" placeholder="自动" />
+              </label>
+            </div>
+
+            <label class="confirm-row">
+              <input id="confirmRights" type="checkbox" />
+              <span>我确认拥有下载、转写或合成这些内容的授权，或该内容允许这样使用。</span>
+            </label>
+
+            <div class="actions">
+              <button class="primary" type="submit">开始下载</button>
+              <button class="secondary" id="refreshButton" type="button">刷新状态</button>
+            </div>
+          </form>
+
+          <aside class="side-panel" aria-label="环境状态">
+            <h2>环境</h2>
+            <div id="envList" class="env-list"></div>
+            <div id="installHint" class="install-hint" hidden></div>
+          </aside>
+        </div>
+      </section>
+
+      <section class="batches-section" id="batchesSection" aria-labelledby="batches-title" hidden>
+        <div class="section-heading">
+          <h2 id="batches-title">批次</h2>
+          <span id="batchCount">0 个批次</span>
+        </div>
+        <div id="batches" class="batches"></div>
+      </section>
+
+      <section class="jobs-section" aria-labelledby="jobs-title">
+        <div class="section-heading">
+          <h2 id="jobs-title">任务</h2>
+          <span id="jobCount">0 个任务</span>
+        </div>
+        <div id="message" class="message" hidden></div>
+        <div id="jobs" class="jobs"></div>
+      </section>
+    </main>
+
+    <div class="batch-dialog" id="batchDialog" hidden>
+      <section class="batch-card" role="dialog" aria-modal="true" aria-labelledby="batchTitle">
+        <header class="batch-head">
+          <div>
+            <h2 id="batchTitle">选择批量处理的视频</h2>
+            <p id="batchSummary"></p>
+          </div>
+          <button class="ghost" id="batchClose" type="button" aria-label="关闭">关闭</button>
+        </header>
+        <div class="batch-toolbar">
+          <button class="secondary" id="batchSelectAll" type="button">全选</button>
+          <button class="secondary" id="batchSelectNone" type="button">清空</button>
+          <input id="batchRange" type="text" placeholder="1-20,30-70" />
+          <button class="secondary" id="batchApplyRange" type="button">按范围选择</button>
+          <span id="batchSelectedCount">0 个已选</span>
+        </div>
+        <div class="batch-mode-row">
+          <label class="batch-choice">
+            <input type="radio" name="batchMode" value="download" />
+            <span>仅下载</span>
+          </label>
+          <label class="batch-choice">
+            <input type="radio" name="batchMode" value="transcribe" />
+            <span>下载后转文字</span>
+          </label>
+          <label class="batch-option" id="batchMergeWrap">
+            <input id="batchMergeTranscripts" type="checkbox" checked />
+            <span>转写完成后合并为总文档</span>
+          </label>
+        </div>
+        <div class="batch-list" id="batchList"></div>
+        <div class="batch-loadmore" id="batchLoadMoreWrap" hidden>
+          <button class="secondary" id="batchLoadMore" type="button">加载更多</button>
+        </div>
+        <footer class="batch-footer">
+          <label class="batch-option">
+            <span>同时处理</span>
+            <input id="batchConcurrency" type="number" min="1" max="16" value="4" />
+            <span>个</span>
+          </label>
+          <label class="batch-option">
+            <input id="batchOpenWhenDone" type="checkbox" checked />
+            <span>完成后打开文件夹</span>
+          </label>
+          <button class="secondary" id="batchCancel" type="button">取消</button>
+          <button class="primary" id="batchStart" type="button">开始批量处理</button>
+        </footer>
+      </section>
+    </div>
+
+    <script src="/static/app.js?v=20" defer></script>
+  </body>
+</html>

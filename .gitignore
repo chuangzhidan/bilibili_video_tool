@@ -1,0 +1,17 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# 运行产物（视频/音频/转写文件，体积大且含个人内容，绝不入库）
+downloads/
+uploads/
+transcripts/
+
+# 模型文件（数百 MB，超 GitHub 单文件上限；按 README 自行下载）
+models/
+
+# 日志与系统文件
+*.log
+.DS_Store
