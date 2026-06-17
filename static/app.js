@@ -547,7 +547,7 @@ function renderJob(job) {
   ].filter(Boolean).join("");
   const paths = job.batchId ? "" : [job.videoPath, job.transcriptPath, job.srtPath].filter(Boolean)
     .map((path) => `<div class="job-path">${escapeHtml(path)}</div>`).join("");
-  const logs = (job.logs || []).slice(-5).map((item) => (
+  const logs = (job.logs || []).slice(-80).map((item) => (
     `<div class="log-line">[${escapeHtml(item.time)}] ${escapeHtml(item.message)}</div>`
   )).join("");
   const stopBtn = (job.status === "queued" || job.status === "running")

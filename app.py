@@ -317,7 +317,19 @@ def _vad_segment_audio(audio_float32: "np.ndarray", sample_rate: int = 16000) ->
         else:
             merged.append(s)
 
-    return merged
+    # 关键：限制单段最长时长。SenseVoice 为短句(≤30s)设计，喂超长块会又慢又错
+    # （合并逻辑可能拼出几百秒的巨块）。这里把超长段按 MAX_SEG 均匀切短。
+    max_seg = 28.0
+    capped: list[tuple[float, float]] = []
+    for s, e in merged:
+        if e - s <= max_seg:
+            capped.append((s, e))
+            continue
+        n = int((e - s) // max_seg) + 1
+        step = (e - s) / n
+        for i in range(n):
+            capped.append((s + i * step, s + (i + 1) * step if i < n - 1 else e))
+    return capped
 
 
 def diarize_samples(job_id: str, audio_float32: "np.ndarray", num_speakers: int = 0) -> list[tuple[float, float, int]]:
@@ -1801,12 +1813,19 @@ def transcribe_video(job_id: str, video_path: Path, payload: dict[str, Any]) -> 
 
                 update_job(job_id, stage="转写中", percent=90)
                 index = 0
+                prev_end = -1.0  # 上一段的结束时间，用于判断是否为真实语音起点
                 for seg_start, seg_end, spk in asr_units:
                     with JOB_CANCEL_LOCK:
                         flag = JOB_CANCEL_FLAGS.get(job_id)
                     if flag and flag.is_set():
                         raise CancelJobException("任务已被用户取消")
-                    s_idx = int(seg_start * sample_rate)
+                    # 仅在"真实语音起点"（前面有静音间隔，含视频开头）给左侧留余量，
+                    # 避免 VAD 起点滞后把首字截掉（如"同样是千亿"→"0亿"）。
+                    # 被限长切开的连续子段之间不留，否则会重复识别边界文字。
+                    is_onset = seg_start - prev_end > 0.3
+                    prev_end = seg_end
+                    pad_l = int(0.5 * sample_rate) if is_onset else 0
+                    s_idx = max(0, int(seg_start * sample_rate) - pad_l)
                     e_idx = min(int(seg_end * sample_rate), total_samples)
                     chunk_audio = audio_float32[s_idx:e_idx]
                     if len(chunk_audio) < sample_rate * 0.1:
@@ -1831,7 +1850,7 @@ def transcribe_video(job_id: str, video_path: Path, payload: dict[str, Any]) -> 
             append_log(job_id, f"SenseVoice 失败（{e}），降级到 faster-whisper")
             segments = []
 
-    if engine == "mlx" and module_exists("mlx_whisper"):
+    if not completed and engine == "mlx" and module_exists("mlx_whisper"):
         # mlx-whisper 依赖远端模型仓库，默认不开启；显式设置 WHISPER_ENGINE=mlx 才会尝试
         try:
             import mlx_whisper  # type: ignore
@@ -1856,10 +1875,9 @@ def transcribe_video(job_id: str, video_path: Path, payload: dict[str, Any]) -> 
         except Exception as e:
             append_log(job_id, f"mlx-whisper 失败（{e}），自动降级到 faster-whisper")
             segments = []
-    elif engine == "mlx":
+    elif not completed and engine == "mlx":
         append_log(job_id, "已请求 mlx-whisper，但当前环境未安装，自动降级到 faster-whisper")
-    elif module_exists("mlx_whisper"):
-        append_log(job_id, "mlx-whisper 已安装但默认关闭；如需启用，请用 WHISPER_ENGINE=mlx 启动服务")
+    # 注：SenseVoice 成功后不再提示 mlx，避免误以为有多余步骤
 
     if not completed and module_exists("faster_whisper"):
         try:

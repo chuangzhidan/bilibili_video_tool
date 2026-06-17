@@ -535,6 +535,8 @@ button:disabled {
   margin-top: 12px;
   border-top: 1px solid var(--line);
   padding-top: 10px;
+  max-height: 220px;
+  overflow-y: auto;
 }
 
 .empty {
