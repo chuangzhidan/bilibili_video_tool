@@ -318,17 +318,39 @@ def _vad_segment_audio(audio_float32: "np.ndarray", sample_rate: int = 16000) ->
             merged.append(s)
 
     # 关键：限制单段最长时长。SenseVoice 为短句(≤30s)设计，喂超长块会又慢又错
-    # （合并逻辑可能拼出几百秒的巨块）。这里把超长段按 MAX_SEG 均匀切短。
+    # （合并逻辑可能拼出几百秒的巨块）。把超长段切短，且切点选在"能量最低处"
+    # （字词间的微停顿），避免硬切在词中间丢字（如"最没有技术"切丢"没有"）。
+    import numpy as np  # type: ignore
+
     max_seg = 28.0
+    win_lo = 22.0  # 在 [cur+win_lo, cur+max_seg] 窗口里找最安静的点下刀
+
+    def _quietest_cut(seg_start: float) -> float:
+        lo_i = int((seg_start + win_lo) * sample_rate)
+        hi_i = int((seg_start + max_seg) * sample_rate)
+        w = int(0.1 * sample_rate)
+        step = int(0.02 * sample_rate)
+        hi_i = min(hi_i, len(audio_float32) - w)
+        if hi_i <= lo_i:
+            return seg_start + max_seg
+        best_i, best_e = lo_i, float("inf")
+        for i in range(lo_i, hi_i, step):
+            block = audio_float32[i:i + w]
+            energy = float(np.dot(block, block))
+            if energy < best_e:
+                best_e, best_i = energy, i
+        return (best_i + w // 2) / sample_rate
+
     capped: list[tuple[float, float]] = []
     for s, e in merged:
-        if e - s <= max_seg:
-            capped.append((s, e))
-            continue
-        n = int((e - s) // max_seg) + 1
-        step = (e - s) / n
-        for i in range(n):
-            capped.append((s + i * step, s + (i + 1) * step if i < n - 1 else e))
+        cur = s
+        while e - cur > max_seg:
+            cut = _quietest_cut(cur)
+            if cut <= cur + 1.0 or cut >= e:  # 兜底，避免死循环
+                cut = cur + max_seg
+            capped.append((cur, cut))
+            cur = cut
+        capped.append((cur, e))
     return capped
 
 
