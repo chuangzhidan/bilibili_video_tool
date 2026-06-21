@@ -1344,6 +1344,10 @@ def _ytdlp_download(job_id: str, payload: dict[str, Any]) -> Path:
         # 连接超时与读取超时，避免弱 CDN 卡死
         "socket_timeout": 30,
     }
+    # B 站直连、不走代理：避免继承环境里残留的代理变量（如已关闭的 127.0.0.1:xxxxx）
+    # 导致 "Unable to connect to proxy"。非 B 站则保留默认（可走系统代理，便于 YouTube 等）。
+    if is_bilibili_url(str(payload.get("url") or "")):
+        options["proxy"] = ""
     if cookie_browser != "none":
         options["cookiesfrombrowser"] = (cookie_browser,)
         append_log(job_id, f"尝试读取 {cookie_browser} 浏览器 Cookie")
