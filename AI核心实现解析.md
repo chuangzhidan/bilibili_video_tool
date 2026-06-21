@@ -4,13 +4,13 @@
 
 ---
 
-## 技术亮点（可写入简历）
+## 技术亮点
 
 > 一个**完全本地化、离线、隐私安全**的网络视频下载 + 语音转写工具：单文件 Python（约 3000 行）实现 Web 服务 + 视频下载 + AI 语音转写全链路，全程 CPU、数据不出本机。
 
 **核心技术栈**：Python · sherpa-onnx（ONNX 推理）· SenseVoice / Silero VAD / pyannote · yt-dlp · ffmpeg · 原生 HTTP 服务 + 前端
 
-可直接用于简历的要点（含量化数据）：
+要点（含量化数据）：
 
 - **离线语音转写流水线**：用 sherpa-onnx 运行 ONNX 模型，串起 **VAD（Silero）→ ASR（阿里 SenseVoice，int8 量化）→ 可选说话人分离（pyannote 分割 + 3D‑Speaker 声纹）**，全离线、CPU 即可、约 40× 实时速度。
 
