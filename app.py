@@ -104,6 +104,7 @@ MLX_MODEL_MAP: dict[str, str] = {
 }
 LANGUAGES = {"", "zh", "en", "ja", "ko"}
 AUDIO_SUFFIXES = {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".wma", ".aiff", ".aif"}
+AUDIO_EXPORT_FORMATS = {"mp3", "m4a"}  # 下载时可提取的音频格式
 VIDEO_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
 LOCAL_MEDIA_SUFFIXES = AUDIO_SUFFIXES | VIDEO_SUFFIXES
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
@@ -615,6 +616,8 @@ def create_job(payload: dict[str, Any]) -> dict[str, Any]:
         "outputDir": str(payload.get("downloadDir") or ""),
         "videoPath": "",
         "videoUrl": "",
+        "audioPath": "",
+        "audioUrl": "",
         "transcriptPath": "",
         "transcriptUrl": "",
         "srtPath": "",
@@ -675,12 +678,13 @@ def job_summary(job: dict[str, Any]) -> dict[str, Any]:
     summary_keys = {
         "id", "kind", "status", "stage", "percent", "url", "quality", "resolution", "transcribe",
         "outputFormats", "title", "batchId", "batchTitle", "batchIndex", "outputDir", "videoPath",
-        "videoUrl", "transcriptPath", "transcriptUrl", "srtPath", "srtUrl", "plainPath", "plainUrl",
+        "videoUrl", "audioPath", "audioUrl", "transcriptPath", "transcriptUrl", "srtPath", "srtUrl",
+        "plainPath", "plainUrl",
         "mdPath", "mdUrl", "docxPath", "docxUrl", "pdfPath", "pdfUrl", "error", "speed", "eta",
         "createdAt", "updatedAt",
     }
     summary = {key: job.get(key) for key in summary_keys if key in job}
-    summary["logs"] = list(job.get("logs") or [])[-5:]
+    summary["logs"] = list(job.get("logs") or [])[-80:]
     return summary
 
 
@@ -1295,6 +1299,56 @@ def download_video(job_id: str, payload: dict[str, Any]) -> Path:
         return _ytdlp_download(job_id, scraped_payload)
 
 
+def extract_audio_after_download(job_id: str, source_path: Path, payload: dict[str, Any]) -> Path:
+    """下载完成后提取音频；按需删除原视频。返回最终音频路径（未启用则原样返回）。
+
+    - extractAudio 关闭：直接返回原文件。
+    - keepVideo=False：删除视频，仅留音频（配合 _ytdlp_download 的 bestaudio，多数情况下本就只下了音频流）。
+    - keepVideo=True：视频与音频都保留。
+    """
+    if not payload.get("extractAudio") or not source_path.name or not source_path.exists():
+        return source_path
+    fmt = str(payload.get("audioFormat") or "mp3").lower()
+    if fmt not in AUDIO_EXPORT_FORMATS:
+        fmt = "mp3"
+    keep_video = bool(payload.get("keepVideo"))
+    out_dir = source_path.parent
+    src_is_video = source_path.suffix.lower() in VIDEO_SUFFIXES
+
+    update_job(job_id, stage="提取音频中", percent=90)
+    append_log(job_id, f"提取音频（{fmt}）…")
+
+    if source_path.suffix.lower() == f".{fmt}":
+        audio_path = source_path  # bestaudio 已是目标格式，无需转码
+    else:
+        audio_path = unique_file_path(out_dir, f"{source_path.stem}.{fmt}")
+        codec = ["-c:a", "libmp3lame", "-q:a", "2"] if fmt == "mp3" else ["-c:a", "aac", "-b:a", "192k"]
+        run_cancellable_subprocess(
+            job_id,
+            ["ffmpeg", "-nostdin", "-y", "-i", str(source_path), "-vn", *codec, str(audio_path)],
+            timeout=1800,
+            error_prefix="提取音频",
+        )
+
+    # 删除原文件：视频(且未勾保留) 或 转码后多余的中间音频流
+    if audio_path != source_path and not (src_is_video and keep_video):
+        source_path.unlink(missing_ok=True)
+
+    kind = artifact_kind_for_path(audio_path)
+    changes: dict[str, Any] = {
+        "audioPath": str(audio_path.resolve()),
+        "audioUrl": artifact_url(kind, audio_path),
+    }
+    if src_is_video and not keep_video:
+        changes["videoPath"] = ""
+        changes["videoUrl"] = ""
+        append_log(job_id, f"已删除原视频，仅保留音频：{audio_path.name}")
+    else:
+        append_log(job_id, f"音频已保存：{audio_path.name}")
+    update_job(job_id, **changes)
+    return audio_path
+
+
 def _ytdlp_download(job_id: str, payload: dict[str, Any]) -> Path:
     """核心 yt-dlp 下载逻辑。"""
     from yt_dlp import YoutubeDL
@@ -1348,11 +1402,16 @@ def _ytdlp_download(job_id: str, payload: dict[str, Any]) -> Path:
     # 导致 "Unable to connect to proxy"。非 B 站则保留默认（可走系统代理，便于 YouTube 等）。
     if is_bilibili_url(str(payload.get("url") or "")):
         options["proxy"] = ""
+    # 仅提取音频且不保留视频时，只下载音频流（更快更小，无需下整段视频）
+    audio_only = bool(payload.get("extractAudio")) and not payload.get("keepVideo") and not payload.get("transcribe")
+    if audio_only:
+        options["format"] = "bestaudio/best"
     if cookie_browser != "none":
         options["cookiesfrombrowser"] = (cookie_browser,)
         append_log(job_id, f"尝试读取 {cookie_browser} 浏览器 Cookie")
 
     found_path: Path | None = None
+    _ok_suffix = {".mp4", ".mkv", ".webm", ".mov"} | (AUDIO_SUFFIXES if audio_only else set())
 
     def postprocessor_hook(data: dict[str, Any]) -> None:
         nonlocal found_path
@@ -1360,7 +1419,7 @@ def _ytdlp_download(job_id: str, payload: dict[str, Any]) -> Path:
             fp = data.get("info_dict", {}).get("filepath") or data.get("filepath")
             if fp:
                 candidate = Path(fp)
-                if candidate.exists() and candidate.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}:
+                if candidate.exists() and candidate.suffix.lower() in _ok_suffix:
                     found_path = candidate
 
     options["postprocessor_hooks"] = [postprocessor_hook]
@@ -2033,6 +2092,8 @@ def run_job(job_id: str, payload: dict[str, Any]) -> None:
             if flag.is_set():
                 raise CancelJobException("任务已被用户取消")
             transcribe_video(job_id, video_path, payload)
+        else:
+            extract_audio_after_download(job_id, video_path, payload)
         update_job(job_id, status="done", stage="完成", percent=100)
     except CancelJobException:
         update_job(job_id, status="cancelled", stage="已取消", error="任务已被用户取消", percent=0, speed="", eta="")
@@ -2106,6 +2167,7 @@ def run_batch_download_phase(job_id: str, payload: dict[str, Any]) -> None:
         if payload.get("transcribe"):
             update_job(job_id, status="running", stage="等待转写", percent=82, videoPath=str(video_path.resolve()))
         else:
+            extract_audio_after_download(job_id, video_path, payload)
             update_job(job_id, status="done", stage="完成", percent=100)
             clear_job_cancel_flag(job_id)
     except CancelJobException:
@@ -2154,6 +2216,9 @@ def normalized_payload(raw: dict[str, Any]) -> dict[str, Any]:
         "docxFontSize": str(raw.get("docxFontSize") or DEFAULT_DOCX_SIZE),
         "diarize": bool(raw.get("diarize")),
         "numSpeakers": bounded_int(raw.get("numSpeakers"), 0, 0, MAX_SPEAKERS),
+        "extractAudio": bool(raw.get("extractAudio")),
+        "audioFormat": str(raw.get("audioFormat") or "mp3") if str(raw.get("audioFormat") or "mp3") in AUDIO_EXPORT_FORMATS else "mp3",
+        "keepVideo": bool(raw.get("keepVideo")),
     }
 
 
@@ -2748,6 +2813,9 @@ def normalized_batch_options(raw: dict[str, Any]) -> dict[str, Any]:
         "docxFontSize": str(raw.get("docxFontSize") or DEFAULT_DOCX_SIZE),
         "diarize": bool(raw.get("diarize")),
         "numSpeakers": bounded_int(raw.get("numSpeakers"), 0, 0, MAX_SPEAKERS),
+        "extractAudio": bool(raw.get("extractAudio")),
+        "audioFormat": str(raw.get("audioFormat") or "mp3") if str(raw.get("audioFormat") or "mp3") in AUDIO_EXPORT_FORMATS else "mp3",
+        "keepVideo": bool(raw.get("keepVideo")),
         "outputFormats": list(output_formats),
         "batchConcurrency": batch_concurrency,
     }

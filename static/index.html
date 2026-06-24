@@ -90,6 +90,22 @@
                 </select>
               </label>
 
+              <label class="field download-only checkbox-field">
+                <span><input type="checkbox" id="extractAudio" name="extractAudio" />下载后提取音频</span>
+              </label>
+
+              <label class="field download-only">
+                <span>音频格式</span>
+                <select id="audioFormat" name="audioFormat">
+                  <option value="mp3" selected>MP3</option>
+                  <option value="m4a">M4A</option>
+                </select>
+              </label>
+
+              <label class="field download-only checkbox-field">
+                <span><input type="checkbox" id="keepVideo" name="keepVideo" />提取音频后保留原视频（默认删除）</span>
+              </label>
+
               <label class="field transcribe-only">
                 <span>模型</span>
                 <select id="modelSize" name="modelSize">
@@ -248,6 +264,6 @@
       </section>
     </div>
 
-    <script src="/static/app.js?v=21" defer></script>
+    <script src="/static/app.js?v=22" defer></script>
   </body>
 </html>

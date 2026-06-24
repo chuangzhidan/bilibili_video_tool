@@ -161,6 +161,14 @@ function selectedDiarizeOptions() {
   };
 }
 
+function selectedAudioOptions() {
+  return {
+    extractAudio: Boolean(document.querySelector("#extractAudio")?.checked),
+    audioFormat: document.querySelector("#audioFormat")?.value || "mp3",
+    keepVideo: Boolean(document.querySelector("#keepVideo")?.checked),
+  };
+}
+
 function fileSuffix(name) {
   const index = String(name || "").lastIndexOf(".");
   return index >= 0 ? String(name).slice(index).toLowerCase() : "";
@@ -538,6 +546,7 @@ function renderJob(job) {
   const meta = [batchLabel, statusText(job), job.stage, job.speed, job.eta].filter(Boolean).join(" · ");
   const links = job.batchId ? "" : [
     job.videoUrl ? `<a href="${escapeHtml(job.videoUrl)}">下载视频</a>` : "",
+    job.audioUrl ? `<a href="${escapeHtml(job.audioUrl)}">下载音频</a>` : "",
     job.transcriptUrl ? `<a href="${escapeHtml(job.transcriptUrl)}">带时间戳</a>` : "",
     job.plainUrl ? `<a href="${escapeHtml(job.plainUrl)}">纯文本</a>` : "",
     job.srtUrl ? `<a href="${escapeHtml(job.srtUrl)}">SRT字幕</a>` : "",
@@ -827,6 +836,7 @@ form.addEventListener("submit", async (event) => {
         outputFormats: mode === "transcribe" ? selectedOutputFormats() : undefined,
         ...(mode === "transcribe" ? selectedDocxStyle() : {}),
         ...(mode === "transcribe" ? selectedDiarizeOptions() : {}),
+        ...(mode === "download" ? selectedAudioOptions() : {}),
         confirmRights: document.querySelector("#confirmRights").checked,
       };
       const rawInput = payload.url;
