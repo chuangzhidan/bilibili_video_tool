@@ -17,6 +17,7 @@ import threading
 import time
 import traceback
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1069,14 +1070,208 @@ def scrape_page_video_info(page_url: str, job_id: str = "") -> tuple[str, str]:
     return video_url, page_title
 
 
+def _http_get_bytes(url: str, referer: str = "", timeout: int = 30, retries: int = 3) -> bytes:
+    """带 UA/Referer 与重试的二进制下载，用于抓取 m3u8 分片与密钥。"""
+    headers = dict(DEFAULT_HTTP_HEADERS)
+    if referer:
+        headers["Referer"] = referer
+    last: Exception | None = None
+    for i in range(retries):
+        try:
+            with urlopen(Request(url, headers=headers), timeout=timeout) as resp:
+                return resp.read()
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if i < retries - 1:
+                time.sleep(1)
+    raise last or RuntimeError(f"下载失败：{url}")
+
+
+def _parse_m3u8(m3u8_url: str, referer: str) -> dict[str, Any] | None:
+    """解析 m3u8（自动展开 master → 最高码率媒体列表）。
+
+    返回 {segments, key_url, total_dur, out_lines}；out_lines 是把分片/密钥 URI
+    改写成本地文件名后的播放列表内容。无法解析时返回 None（调用方回退直连 ffmpeg）。
+    """
+    try:
+        text = _http_get_bytes(m3u8_url, referer, timeout=15).decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    if "#EXTM3U" not in text:
+        return None
+
+    # master 列表：挑选最高 BANDWIDTH 的变体，再取其媒体列表
+    if "#EXT-X-STREAM-INF" in text:
+        lines = text.splitlines()
+        best_bw, best_uri = -1, ""
+        for i, line in enumerate(lines):
+            if line.startswith("#EXT-X-STREAM-INF"):
+                bw_m = re.search(r"BANDWIDTH=(\d+)", line)
+                bw = int(bw_m.group(1)) if bw_m else 0
+                for nxt in lines[i + 1:]:
+                    if nxt.strip() and not nxt.startswith("#"):
+                        if bw > best_bw:
+                            best_bw, best_uri = bw, nxt.strip()
+                        break
+        if not best_uri:
+            return None
+        m3u8_url = urljoin(m3u8_url, best_uri)
+        try:
+            text = _http_get_bytes(m3u8_url, referer, timeout=15).decode("utf-8", errors="replace")
+        except Exception:
+            return None
+
+    segments: list[str] = []
+    key_url: str | None = None
+    total_dur = 0.0
+    out_lines: list[str] = []
+    seg_idx = 0
+    for raw in text.splitlines():
+        s = raw.strip()
+        if s.startswith("#EXT-X-KEY"):
+            method = re.search(r"METHOD=([^,]+)", s)
+            uri_m = re.search(r'URI="([^"]+)"', s)
+            if method and method.group(1) != "NONE" and uri_m:
+                key_url = urljoin(m3u8_url, uri_m.group(1))
+                s = s.replace(uri_m.group(1), "key.key")  # 改写为本地密钥文件
+            out_lines.append(s)
+        elif s.startswith("#EXTINF"):
+            d = re.search(r"#EXTINF:([\d.]+)", s)
+            if d:
+                total_dur += float(d.group(1))
+            out_lines.append(s)
+        elif s and not s.startswith("#"):
+            segments.append(urljoin(m3u8_url, s))
+            out_lines.append(f"seg{seg_idx:05d}.ts")  # 改写为本地分片文件
+            seg_idx += 1
+        else:
+            out_lines.append(s)  # 保留 MEDIA-SEQUENCE 等标签，确保 IV 推导正确
+
+    if not segments:
+        return None
+    return {"segments": segments, "key_url": key_url,
+            "total_dur": total_dur, "out_lines": out_lines}
+
+
 def _ffmpeg_hls_download(job_id: str, m3u8_url: str, output_dir: Path,
                          title: str = "", referer: str = "") -> Path:
-    """用 ffmpeg 直接下载 AES-128 加密的 m3u8 流，绕过 yt-dlp 的 CBC 填充问题。"""
+    """下载 AES-128 加密的 m3u8 流。
+
+    优先解析播放列表并用线程池并发抓取分片（网络这段并行，速度可数倍于单连接），
+    再让 ffmpeg 在本地完成 AES-128 解密与合流；解析失败则回退到直连 ffmpeg。
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^\w\s\-_.]", "_", title).strip(" ._")[:120] if title else "video"
     safe_name = safe_name or "video"
     out_path = unique_file_path(output_dir, f"{safe_name}.mp4")
 
+    parsed = _parse_m3u8(m3u8_url, referer)
+    if not parsed:
+        append_log(job_id, "无法解析分片列表，改用 ffmpeg 直连下载…")
+        return _ffmpeg_hls_download_direct(job_id, m3u8_url, out_path, referer)
+
+    segments: list[str] = parsed["segments"]
+    key_url: str | None = parsed["key_url"]
+    total_dur: float = parsed["total_dur"]
+    out_lines: list[str] = parsed["out_lines"]
+    n = len(segments)
+    tmp_dir = output_dir / f".hls_{job_id[:8]}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    cancel = get_job_cancel_flag(job_id)
+
+    dur_txt = f"，总时长 {int(total_dur) // 60}:{int(total_dur) % 60:02d}" if total_dur else ""
+    append_log(job_id, f"并发下载 {n} 个分片{dur_txt}…")
+    update_job(job_id, stage="并发下载分片 0%", percent=10)
+
+    try:
+        if key_url:
+            (tmp_dir / "key.key").write_bytes(_http_get_bytes(key_url, referer))
+
+        def fetch(idx: int) -> None:
+            if cancel.is_set():
+                raise CancelJobException("任务已被用户取消")
+            (tmp_dir / f"seg{idx:05d}.ts").write_bytes(_http_get_bytes(segments[idx], referer))
+
+        done = 0
+        failed: list[int] = []
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            futs = {ex.submit(fetch, i): i for i in range(n)}
+            for fut in as_completed(futs):
+                if cancel.is_set():
+                    for f in futs:
+                        f.cancel()
+                    raise CancelJobException("任务已被用户取消")
+                try:
+                    fut.result()
+                except CancelJobException:
+                    for f in futs:
+                        f.cancel()
+                    raise
+                except Exception:  # noqa: BLE001
+                    failed.append(futs[fut])
+                    continue
+                done += 1
+                if done % 5 == 0 or done == n:
+                    update_job(job_id, stage=f"并发下载分片 {int(100 * done / n)}%",
+                               percent=10 + int(78 * done / n))
+
+        if failed:
+            raise RuntimeError(f"有 {len(failed)} 个分片下载失败，CDN 可能不稳定，请重试")
+
+        playlist = tmp_dir / "local.m3u8"
+        playlist.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+        update_job(job_id, stage="合并分片中", percent=90)
+        append_log(job_id, "分片下载完成，正在本地解密合并…")
+        # 本地播放列表 + AES 密钥：只读本地文件，需放开 file/crypto 协议白名单
+        run_cancellable_subprocess(
+            job_id,
+            ["ffmpeg", "-nostdin", "-y",
+             "-allowed_extensions", "ALL",
+             "-protocol_whitelist", "file,crypto,data",
+             "-i", str(playlist),
+             "-c", "copy",
+             "-bsf:a", "aac_adtstoasc",
+             "-movflags", "+faststart",
+             str(out_path)],
+            timeout=1800,
+            error_prefix="合并 m3u8 分片",
+        )
+        if not out_path.exists() or out_path.stat().st_size < 1024:
+            out_path.unlink(missing_ok=True)
+            raise RuntimeError("合并 m3u8 分片失败，可能是密钥或分片损坏")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    update_job(
+        job_id,
+        videoPath=str(out_path.resolve()),
+        videoUrl=artifact_url("downloads", out_path),
+        stage="视频已保存",
+        percent=100,
+        speed="", eta="",
+    )
+    append_log(job_id, f"本地文件：{out_path.resolve()}")
+    return out_path
+
+
+def _probe_hls_duration(m3u8_url: str, referer: str) -> float:
+    """用 ffprobe 探测流总时长（秒），用于直连下载时计算真实进度。失败返回 0。"""
+    cmd = ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
+           "-of", "default=nw=1:nk=1"]
+    if referer:
+        cmd += ["-headers", f"Referer: {referer}\r\n"]
+    cmd.append(m3u8_url)
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout.strip()
+        return float(out)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _ffmpeg_hls_download_direct(job_id: str, m3u8_url: str, out_path: Path,
+                                referer: str = "") -> Path:
+    """ffmpeg 直连下载 m3u8（无法解析分片列表时的回退）。用 ffprobe 时长驱动真实进度。"""
     headers = f"User-Agent: {DEFAULT_HTTP_HEADERS['User-Agent']}\r\n"
     if referer:
         headers += f"Referer: {referer}\r\n"
@@ -1093,19 +1288,28 @@ def _ffmpeg_hls_download(job_id: str, m3u8_url: str, output_dir: Path,
         str(out_path),
     ]
 
+    total_dur = _probe_hls_duration(m3u8_url, referer)
     update_job(job_id, stage="ffmpeg 下载中（CDN 可能较慢）", percent=10)
-    append_log(job_id, "使用 ffmpeg 直接下载加密 m3u8 流（CDN 较慢请耐心等待）")
+    append_log(job_id, "使用 ffmpeg 直连下载加密 m3u8 流（CDN 较慢请耐心等待）")
 
     process = subprocess.Popen(
         cmd, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        start_new_session=True,
     )
 
     time_re = re.compile(rb"time=(\d+):(\d+):(\d+)")
     last_update = time.time()
     buf = b""
+    cancel = get_job_cancel_flag(job_id)
 
     while True:
+        if cancel.is_set():
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise CancelJobException("任务已被用户取消")
         chunk = process.stderr.read(512)  # type: ignore[union-attr]
         if not chunk:
             break
@@ -1117,7 +1321,11 @@ def _ffmpeg_hls_download(job_id: str, m3u8_url: str, output_dir: Path,
             m = time_re.search(part)
             if m and time.time() - last_update > 3:
                 cur = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
-                update_job(job_id, stage=f"ffmpeg 下载中 {cur // 60}:{cur % 60:02d}")
+                if total_dur > 0:
+                    pct = min(98, 10 + int(88 * cur / total_dur))
+                    update_job(job_id, stage=f"ffmpeg 下载中 {cur // 60}:{cur % 60:02d}", percent=pct)
+                else:
+                    update_job(job_id, stage=f"ffmpeg 下载中 {cur // 60}:{cur % 60:02d}")
                 last_update = time.time()
 
     process.wait()
@@ -1462,6 +1670,13 @@ def _ytdlp_download(job_id: str, payload: dict[str, Any]) -> Path:
                     "请在页面上选择浏览器 Cookie（如 Chrome / Safari），"
                     "确保该浏览器已登录对应网站后重试。"
                 ) from exc
+            # 不支持的 URL / 404 / 代理错误是永久性失败，重试必然再挂——立即抛出，
+            # 让 download_video 尽快进入页面抓取 fallback，省掉最多 2 分钟的无谓等待。
+            if any(kw in err_msg for kw in (
+                "Unsupported URL", "unsupported", "HTTP Error 404",
+                "Unable to connect to proxy", "ProxyError", "proxy",
+            )):
+                raise
             if attempt < 3:
                 append_log(job_id, f"下载中断（第 {attempt}/3 次），60 秒后重试…")
                 time.sleep(60)
