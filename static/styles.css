@@ -654,11 +654,50 @@ button:disabled {
   color: var(--ink);
 }
 
+.batch-search-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--line);
+  background: #fbfdfc;
+}
+
+#batchSearch {
+  flex: 1;
+  min-height: 42px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0 12px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+#batchNumFilter {
+  width: 170px;
+  min-height: 42px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0 12px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+#batchSearchInfo {
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
 .batch-list {
   display: grid;
   gap: 8px;
   overflow: auto;
   padding: 12px 20px;
+}
+
+.batch-item-hidden {
+  display: none !important;
 }
 
 .batch-item {

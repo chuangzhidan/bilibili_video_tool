@@ -27,6 +27,9 @@ const batchSelectAllButton = document.querySelector("#batchSelectAll");
 const batchSelectNoneButton = document.querySelector("#batchSelectNone");
 const batchRangeInput = document.querySelector("#batchRange");
 const batchApplyRangeButton = document.querySelector("#batchApplyRange");
+const batchSearchInput = document.querySelector("#batchSearch");
+const batchNumFilterInput = document.querySelector("#batchNumFilter");
+const batchSearchInfo = document.querySelector("#batchSearchInfo");
 const batchLoadMoreWrap = document.querySelector("#batchLoadMoreWrap");
 const batchLoadMoreButton = document.querySelector("#batchLoadMore");
 const batchModeInputs = Array.from(document.querySelectorAll('input[name="batchMode"]'));
@@ -229,6 +232,50 @@ function selectedBatchItems() {
     .filter(Boolean);
 }
 
+// 当前搜索过滤下“可见”的复选框——全选/清空只作用于这些，便于“搜索后仅选匹配项”。
+function visibleBatchCheckboxes() {
+  return Array.from(
+    batchList.querySelectorAll(".batch-item:not(.batch-item-hidden) input[type='checkbox']"),
+  );
+}
+
+// 解析序号筛选表达式，如 "153, 5-20" → [[153,153],[5,20]]；空/无效返回 []。
+function parseNumberRanges(value) {
+  const ranges = [];
+  (value || "").split(/[,，]/).forEach((part) => {
+    const s = part.trim();
+    const m = s.match(/^(\d+)\s*[-–~]\s*(\d+)$/);
+    if (m) {
+      const a = Number(m[1]);
+      const b = Number(m[2]);
+      ranges.push([Math.min(a, b), Math.max(a, b)]);
+    } else if (/^\d+$/.test(s)) {
+      const n = Number(s);
+      ranges.push([n, n]);
+    }
+  });
+  return ranges;
+}
+
+// 按标题子串 + 列表序号过滤（两者同时生效）；隐藏不匹配行但保留其勾选状态。
+function filterBatchList() {
+  const query = (batchSearchInput.value || "").trim().toLowerCase();
+  const numRanges = parseNumberRanges(batchNumFilterInput.value);
+  const rows = batchList.querySelectorAll(".batch-item");
+  let shown = 0;
+  rows.forEach((row) => {
+    const title = (row.querySelector("strong")?.textContent || "").toLowerCase();
+    const order = Number(row.querySelector(".batch-order")?.textContent) || 0;
+    const titleMatch = !query || title.includes(query);
+    const numMatch = !numRanges.length || numRanges.some(([lo, hi]) => order >= lo && order <= hi);
+    const match = titleMatch && numMatch;
+    row.classList.toggle("batch-item-hidden", !match);
+    if (match) shown += 1;
+  });
+  const active = query || numRanges.length;
+  batchSearchInfo.textContent = active ? `匹配 ${shown} / ${rows.length} 个` : "";
+}
+
 function currentBatchMode() {
   return batchModeInputs.find((node) => node.checked)?.value || "download";
 }
@@ -266,6 +313,9 @@ function updateBatchSelectedCount() {
 function closeBatchDialog() {
   pendingBatch = null;
   batchRangeInput.value = "";
+  batchSearchInput.value = "";
+  batchNumFilterInput.value = "";
+  batchSearchInfo.textContent = "";
   batchDialog.hidden = true;
   document.body.classList.remove("modal-open");
 }
@@ -305,7 +355,7 @@ function updateBatchDialogSummary() {
     summary += `解析到 ${items.length} 个${itemLabel}。`;
   }
   summary += pendingBatch.bulk
-    ? "数量较多，已默认不勾选——请用上方「范围」框选择（如 1-20），或手动勾选。"
+    ? "数量较多，已默认不勾选——可按标题搜索、用「范围」框（如 1-20）选择，或手动勾选。"
     : "可只勾选需要处理的条目。";
   batchSummary.textContent = summary;
   batchLoadMoreWrap.hidden = !pendingBatch.hasMore;
@@ -332,6 +382,9 @@ function showBatchDialog(preview, payload, options = {}) {
   batchOpenWhenDone.checked = true;
   batchMergeTranscripts.checked = Boolean(payload.transcribe);
   batchRangeInput.value = "";
+  batchSearchInput.value = "";
+  batchNumFilterInput.value = "";
+  batchSearchInfo.textContent = "";
   batchList.innerHTML = items.map((item, index) => batchItemRowHtml(item, index, !bulk)).join("");
   updateBatchDialogSummary();
   batchDialog.hidden = false;
@@ -360,6 +413,7 @@ async function loadMoreBatch() {
     // 追加新行（沿用大列表的默认勾选策略）
     const html = more.map((item, i) => batchItemRowHtml(item, base + i, !pendingBatch.bulk)).join("");
     batchList.insertAdjacentHTML("beforeend", html);
+    filterBatchList();  // 新加载的行也遵循当前搜索过滤
     updateBatchDialogSummary();
     updateBatchSelectedCount();
   } catch (error) {
@@ -695,14 +749,22 @@ batchList.addEventListener("change", updateBatchSelectedCount);
 batchModeInputs.forEach((node) => node.addEventListener("change", syncBatchMode));
 batchMergeTranscripts.addEventListener("change", updateBatchSelectedCount);
 batchSelectAllButton.addEventListener("click", () => {
-  batchList.querySelectorAll("input[type='checkbox']").forEach((node) => { node.checked = true; });
+  // 有搜索时仅全选匹配项；无搜索时可见=全部，行为不变
+  visibleBatchCheckboxes().forEach((node) => { node.checked = true; });
   updateBatchSelectedCount();
 });
 batchSelectNoneButton.addEventListener("click", () => {
-  batchList.querySelectorAll("input[type='checkbox']").forEach((node) => { node.checked = false; });
+  visibleBatchCheckboxes().forEach((node) => { node.checked = false; });
   updateBatchSelectedCount();
 });
 batchApplyRangeButton.addEventListener("click", applyBatchRangeSelection);
+batchSearchInput.addEventListener("input", filterBatchList);
+batchNumFilterInput.addEventListener("input", filterBatchList);
+[batchSearchInput, batchNumFilterInput].forEach((node) => {
+  node.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") event.preventDefault();
+  });
+});
 batchLoadMoreButton.addEventListener("click", loadMoreBatch);
 batchRangeInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
