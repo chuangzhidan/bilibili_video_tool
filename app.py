@@ -2570,17 +2570,9 @@ def is_youtube_radio_url(url: str) -> bool:
 
 
 def request_bilibili_json(api_path: str, query: dict[str, Any], referer: str) -> dict[str, Any]:
+    # 带上浏览器登录 Cookie：充电专属合集等内容匿名拿不到章节列表（需登录态）
     api_url = f"https://api.bilibili.com{api_path}?{urlencode(query)}"
-    request = Request(
-        api_url,
-        headers={
-            "User-Agent": "Mozilla/5.0",
-            "Referer": referer,
-            "Accept": "application/json,text/plain,*/*",
-        },
-    )
-    with urlopen(request, timeout=15) as response:
-        return json.loads(response.read().decode("utf-8", errors="replace"))
+    return _bili_get_raw(api_url, referer=referer, cookie=_bili_cookie_header())
 
 
 # ── B 站 wbi 签名（空间投稿列表 / 用户搜索等接口现在强制要求）──
