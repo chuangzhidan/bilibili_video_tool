@@ -2294,6 +2294,16 @@ def transcribe_video(job_id: str, video_path: Path, payload: dict[str, Any]) -> 
         append_log(job_id, f"Word：{docx_path.resolve()}")
     if pdf_path.name:
         append_log(job_id, f"PDF：{pdf_path.resolve()}")
+
+    # 可选：转写完成后删除视频（默认不删）
+    if payload.get("deleteVideoAfterTranscribe") and video_path.exists() and video_path.suffix.lower() in VIDEO_SUFFIXES:
+        try:
+            video_path.unlink(missing_ok=True)
+            update_job(job_id, videoPath="", videoUrl="")
+            append_log(job_id, f"已按设置删除视频：{video_path.name}")
+        except Exception as exc:
+            append_log(job_id, f"删除视频失败（{exc}）")
+
     return txt_path, srt_path, plain_path
 
 
@@ -2431,6 +2441,7 @@ def normalized_payload(raw: dict[str, Any]) -> dict[str, Any]:
         "docxFontSize": str(raw.get("docxFontSize") or DEFAULT_DOCX_SIZE),
         "diarize": bool(raw.get("diarize")),
         "numSpeakers": bounded_int(raw.get("numSpeakers"), 0, 0, MAX_SPEAKERS),
+        "deleteVideoAfterTranscribe": bool(raw.get("deleteVideoAfterTranscribe")),
         "extractAudio": bool(raw.get("extractAudio")),
         "audioFormat": str(raw.get("audioFormat") or "mp3") if str(raw.get("audioFormat") or "mp3") in AUDIO_EXPORT_FORMATS else "mp3",
         "keepVideo": bool(raw.get("keepVideo")),
@@ -3028,6 +3039,7 @@ def normalized_batch_options(raw: dict[str, Any]) -> dict[str, Any]:
         "docxFontSize": str(raw.get("docxFontSize") or DEFAULT_DOCX_SIZE),
         "diarize": bool(raw.get("diarize")),
         "numSpeakers": bounded_int(raw.get("numSpeakers"), 0, 0, MAX_SPEAKERS),
+        "deleteVideoAfterTranscribe": bool(raw.get("deleteVideoAfterTranscribe")),
         "extractAudio": bool(raw.get("extractAudio")),
         "audioFormat": str(raw.get("audioFormat") or "mp3") if str(raw.get("audioFormat") or "mp3") in AUDIO_EXPORT_FORMATS else "mp3",
         "keepVideo": bool(raw.get("keepVideo")),
@@ -3437,6 +3449,7 @@ def start_upload_transcribe_job(fields: dict[str, str], filename: str, file_byte
         "docxFont": docx_font_of(fields.get("docxFont")),
         "docxFontSize": str(fields.get("docxFontSize") or DEFAULT_DOCX_SIZE),
         "diarize": fields.get("diarize") in {"true", "1"},
+        "deleteVideoAfterTranscribe": fields.get("deleteVideoAfterTranscribe") in {"true", "1"},
         "numSpeakers": bounded_int(fields.get("numSpeakers"), 0, 0, MAX_SPEAKERS),
         "outputFormats": list(output_formats),
     }
@@ -3507,6 +3520,7 @@ def start_local_batch_transcribe_jobs(fields: dict[str, str], files: dict[str, d
             "docxFont": docx_font_of(fields.get("docxFont")),
             "docxFontSize": str(fields.get("docxFontSize") or DEFAULT_DOCX_SIZE),
             "diarize": fields.get("diarize") in {"true", "1"},
+        "deleteVideoAfterTranscribe": fields.get("deleteVideoAfterTranscribe") in {"true", "1"},
             "numSpeakers": bounded_int(fields.get("numSpeakers"), 0, 0, MAX_SPEAKERS),
             "outputFormats": list(output_formats),
             "title": title,

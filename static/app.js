@@ -161,6 +161,7 @@ function selectedDiarizeOptions() {
   return {
     diarize: Boolean(document.querySelector("#diarize")?.checked),
     numSpeakers: document.querySelector("#numSpeakers")?.value || "",
+    deleteVideoAfterTranscribe: Boolean(document.querySelector("#deleteVideoAfterTranscribe")?.checked),
   };
 }
 
@@ -447,6 +448,7 @@ async function startSelectedBatch() {
       formData.append("docxFontSize", pendingBatch.payload.docxFontSize || "小四");
       formData.append("diarize", pendingBatch.payload.diarize ? "true" : "false");
       formData.append("numSpeakers", pendingBatch.payload.numSpeakers || "");
+      formData.append("deleteVideoAfterTranscribe", pendingBatch.payload.deleteVideoAfterTranscribe ? "true" : "false");
       formData.append("batchTitle", pendingBatch.batchTitle);
       formData.append("openWhenDone", batchOpenWhenDone.checked ? "true" : "false");
       formData.append("mergeTranscripts", transcribe && batchMergeTranscripts.checked ? "true" : "false");
@@ -877,6 +879,7 @@ form.addEventListener("submit", async (event) => {
       formData.append("docxFont", docxStyle.docxFont);
       formData.append("docxFontSize", docxStyle.docxFontSize);
       formData.append("diarize", diarizeOpts.diarize ? "true" : "false");
+      formData.append("deleteVideoAfterTranscribe", diarizeOpts.deleteVideoAfterTranscribe ? "true" : "false");
       formData.append("numSpeakers", diarizeOpts.numSpeakers);
       formData.append("confirmRights", document.querySelector("#confirmRights").checked ? "true" : "false");
       showMessage("正在上传本地文件，上传完成后会自动创建转写任务。", "info");
