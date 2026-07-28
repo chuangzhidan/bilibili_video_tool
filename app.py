@@ -134,6 +134,52 @@ def whisper_engine() -> str:
 SENSE_VOICE_MODEL_FILE = "model.int8.onnx"  # int8 量化版，~230MB，速度更快
 SILERO_VAD_MODEL = BASE_DIR / "models" / "silero_vad.onnx"
 
+# ── 转写引擎：sensevoice(默认,快) / qwen3(更准,慢, LLM-based) ──
+ASR_ENGINES = {"sensevoice", "qwen3"}
+DEFAULT_ASR_ENGINE = "sensevoice"
+QWEN_ASR_MODEL_DIR = BASE_DIR / "models" / "qwen3-asr-0.6b-hf"
+QWEN_ASR_LOCK = threading.Lock()
+QWEN_ASR_OBJ: dict[str, Any] = {}  # 缓存 (processor, model, device, dtype)
+
+
+def qwen_asr_ready() -> bool:
+    """Qwen3-ASR 模型与依赖是否就绪。"""
+    return (QWEN_ASR_MODEL_DIR / "model.safetensors").is_file() and module_exists("transformers") and module_exists("torch")
+
+
+def asr_engine_of(value: Any) -> str:
+    v = str(value or DEFAULT_ASR_ENGINE).strip().lower()
+    return v if v in ASR_ENGINES else DEFAULT_ASR_ENGINE
+
+
+def get_qwen_asr() -> Any:
+    """懒加载并缓存 Qwen3-ASR（首次加载较慢、占内存~1.5GB）。"""
+    with QWEN_ASR_LOCK:
+        if not QWEN_ASR_OBJ:
+            import torch  # type: ignore
+            from transformers import AutoProcessor, AutoModelForMultimodalLM  # type: ignore
+
+            device = "mps" if torch.backends.mps.is_available() else "cpu"
+            dtype = torch.float16 if device == "mps" else torch.float32
+            proc = AutoProcessor.from_pretrained(str(QWEN_ASR_MODEL_DIR))
+            model = AutoModelForMultimodalLM.from_pretrained(str(QWEN_ASR_MODEL_DIR), dtype=dtype).to(device).eval()
+            QWEN_ASR_OBJ.update({"proc": proc, "model": model, "device": device, "dtype": dtype})
+        return QWEN_ASR_OBJ
+
+
+def qwen_transcribe_chunk(audio_chunk: "np.ndarray", language: str = "zh") -> str:
+    """用 Qwen3-ASR 识别一段音频（16k float32），锁定语言以抑制幻觉。"""
+    import torch  # type: ignore
+
+    obj = get_qwen_asr()
+    proc, model, device, dtype = obj["proc"], obj["model"], obj["device"], obj["dtype"]
+    inputs = proc.apply_transcription_request(audio=audio_chunk, language=language or None).to(device, dtype)
+    with ASR_INFERENCE_LOCK:
+        with torch.inference_mode():
+            out = model.generate(**inputs, max_new_tokens=400, do_sample=False)
+    gen = out[:, inputs["input_ids"].shape[1]:]
+    return str(proc.decode(gen, return_format="transcription_only")[0]).strip()
+
 # ── 说话人分离（speaker diarization）：sherpa-onnx 离线方案，全离线、无需账号 ──
 SPEAKER_DIARIZATION_DIR = BASE_DIR / "models" / "speaker-diarization"
 SEG_MODEL_PATH = SPEAKER_DIARIZATION_DIR / "segmentation" / "model.onnx"
@@ -2050,17 +2096,24 @@ def transcribe_video(job_id: str, video_path: Path, payload: dict[str, Any]) -> 
     completed = False
     engine = whisper_engine()
 
-    # ── 优先：sherpa-onnx SenseVoice（本地 ONNX，阿里，中文专优，完全离线）──
-    if not completed and engine in {"sensevoice", "auto"} and sense_voice_ready():
+    # ── 本地分块 ASR：SenseVoice(默认,快) 或 Qwen3-ASR(更准,慢)。两者共用 VAD 切块 ──
+    asr_engine = str(payload.get("asrEngine") or DEFAULT_ASR_ENGINE)
+    use_qwen = asr_engine == "qwen3" and qwen_asr_ready()
+    if not completed and (use_qwen or (engine in {"sensevoice", "auto"} and sense_voice_ready())):
         try:
             import numpy as np  # type: ignore
             import wave
 
-            append_log(job_id, f"引擎：sherpa-onnx SenseVoice  模型：{SENSE_VOICE_MODEL_DIR}")
+            sv_language = language or "zh"  # 显式指定语言（Qwen 锁定语言可抑制幻觉）
+            recognizer = None
+            if use_qwen:
+                append_log(job_id, f"引擎：Qwen3-ASR（更准，较慢）  模型：{QWEN_ASR_MODEL_DIR.name}")
+                update_job(job_id, stage="加载 Qwen3-ASR 模型", percent=86)
+                get_qwen_asr()  # 预加载（首次较慢）
+            else:
+                append_log(job_id, f"引擎：sherpa-onnx SenseVoice  模型：{SENSE_VOICE_MODEL_DIR}")
+                recognizer = get_sensevoice_recognizer(sv_language)
             update_job(job_id, stage="转写中", percent=87)
-
-            sv_language = language or "zh"  # SenseVoice 必须显式指定语言
-            recognizer = get_sensevoice_recognizer(sv_language)
 
             # sherpa-onnx 接受 16kHz 单声道 PCM，用 ffmpeg 先转换
             import tempfile
@@ -2130,11 +2183,14 @@ def transcribe_video(job_id: str, video_path: Path, payload: dict[str, Any]) -> 
                     chunk_audio = audio_float32[s_idx:e_idx]
                     if len(chunk_audio) < sample_rate * 0.1:
                         continue
-                    stream = recognizer.create_stream()
-                    stream.accept_waveform(sample_rate, chunk_audio)
-                    with ASR_INFERENCE_LOCK:
-                        recognizer.decode_stream(stream)
-                    text = stream.result.text.strip()
+                    if use_qwen:
+                        text = qwen_transcribe_chunk(chunk_audio, sv_language)
+                    else:
+                        stream = recognizer.create_stream()
+                        stream.accept_waveform(sample_rate, chunk_audio)
+                        with ASR_INFERENCE_LOCK:
+                            recognizer.decode_stream(stream)
+                        text = stream.result.text.strip()
                     if text:
                         seg: dict[str, Any] = {"start": seg_start, "end": seg_end, "text": to_simplified(text)}
                         if spk is not None:
@@ -2435,6 +2491,7 @@ def normalized_payload(raw: dict[str, Any]) -> dict[str, Any]:
         "transcribe": bool(raw.get("transcribe")),
         "cookiesBrowser": str(raw.get("cookiesBrowser") or "none"),
         "modelSize": str(raw.get("modelSize") or "small"),
+        "asrEngine": asr_engine_of(raw.get("asrEngine")),
         "language": str(raw.get("language") or ""),
         "outputFormats": list(parse_output_formats(raw.get("outputFormats"))),
         "docxFont": docx_font_of(raw.get("docxFont")),
@@ -3026,6 +3083,7 @@ def normalized_batch_options(raw: dict[str, Any]) -> dict[str, Any]:
         "transcribe": bool(raw.get("transcribe")),
         "cookiesBrowser": cookie_browser,
         "modelSize": model_size,
+        "asrEngine": asr_engine_of(raw.get("asrEngine")),
         "language": language,
         "docxFont": docx_font_of(raw.get("docxFont")),
         "docxFontSize": str(raw.get("docxFontSize") or DEFAULT_DOCX_SIZE),
@@ -3437,6 +3495,7 @@ def start_upload_transcribe_job(fields: dict[str, str], filename: str, file_byte
         "transcribe": True,
         "kind": "local-transcribe",
         "modelSize": model_size,
+        "asrEngine": asr_engine_of(fields.get("asrEngine")),
         "language": language,
         "docxFont": docx_font_of(fields.get("docxFont")),
         "docxFontSize": str(fields.get("docxFontSize") or DEFAULT_DOCX_SIZE),
@@ -3508,6 +3567,7 @@ def start_local_batch_transcribe_jobs(fields: dict[str, str], files: dict[str, d
             "transcribe": True,
             "kind": "local-batch-transcribe",
             "modelSize": model_size,
+            "asrEngine": asr_engine_of(fields.get("asrEngine")),
             "language": language,
             "docxFont": docx_font_of(fields.get("docxFont")),
             "docxFontSize": str(fields.get("docxFontSize") or DEFAULT_DOCX_SIZE),

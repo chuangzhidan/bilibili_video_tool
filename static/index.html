@@ -107,7 +107,15 @@
               </label>
 
               <label class="field transcribe-only">
-                <span>模型</span>
+                <span>转写引擎</span>
+                <select id="asrEngine" name="asrEngine">
+                  <option value="sensevoice" selected>SenseVoice（默认，快）</option>
+                  <option value="qwen3">Qwen3-ASR（更准，较慢）</option>
+                </select>
+              </label>
+
+              <label class="field transcribe-only">
+                <span>模型（仅 Whisper 引擎生效）</span>
                 <select id="modelSize" name="modelSize">
                   <option value="tiny">tiny（最快，质量低）</option>
                   <option value="base">base</option>
@@ -273,6 +281,6 @@
       </section>
     </div>
 
-    <script src="/static/app.js?v=23" defer></script>
+    <script src="/static/app.js?v=24" defer></script>
   </body>
 </html>
