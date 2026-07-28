@@ -152,6 +152,30 @@ def asr_engine_of(value: Any) -> str:
     return v if v in ASR_ENGINES else DEFAULT_ASR_ENGINE
 
 
+_HANGUL_KANA_RE = re.compile(r"[가-힣ぁ-んァ-ンｱ-ﾝ]")
+
+
+def asr_text_is_garbage(text: str, language: str = "zh") -> bool:
+    """判断一段 ASR 输出是否疑似幻觉（Qwen 在 MPS 上偶发跑偏：韩/日文、大量拉丁、重复符号）。"""
+    t = (text or "").strip()
+    if not t:
+        return False  # 空=静音，正常
+    if re.search(r"(.)\1{3,}", t):  # 同一字符重复≥4次（0000/aaaa）
+        return True
+    zh = language.startswith("zh")
+    if zh and _HANGUL_KANA_RE.search(t):  # 中文场景冒出韩文/日文假名
+        return True
+    letters = len(re.findall(r"[A-Za-z]", t))
+    if zh and letters > 5 and letters > 0.4 * len(t):  # 几乎全是拉丁字母
+        return True
+    toks = [x for x in re.split(r"\s+", t) if x]  # 某个词重复出现多次（comment 0 0 0 0）
+    if len(toks) >= 4:
+        from collections import Counter
+        if Counter(toks).most_common(1)[0][1] >= 4:
+            return True
+    return False
+
+
 def get_qwen_asr() -> Any:
     """懒加载并缓存 Qwen3-ASR（首次加载较慢、占内存~1.5GB）。"""
     with QWEN_ASR_LOCK:
@@ -2110,6 +2134,8 @@ def transcribe_video(job_id: str, video_path: Path, payload: dict[str, Any]) -> 
                 append_log(job_id, f"引擎：Qwen3-ASR（更准，较慢）  模型：{QWEN_ASR_MODEL_DIR.name}")
                 update_job(job_id, stage="加载 Qwen3-ASR 模型", percent=86)
                 get_qwen_asr()  # 预加载（首次较慢）
+                if sense_voice_ready():  # 备用：Qwen 某段幻觉时兜底
+                    recognizer = get_sensevoice_recognizer(sv_language)
             else:
                 append_log(job_id, f"引擎：sherpa-onnx SenseVoice  模型：{SENSE_VOICE_MODEL_DIR}")
                 recognizer = get_sensevoice_recognizer(sv_language)
@@ -2166,6 +2192,7 @@ def transcribe_video(job_id: str, video_path: Path, payload: dict[str, Any]) -> 
 
                 update_job(job_id, stage="转写中", percent=90)
                 index = 0
+                qwen_fallbacks = 0  # Qwen 幻觉段用 SenseVoice 兜底的次数
                 prev_end = -1.0  # 上一段的结束时间，用于判断是否为真实语音起点
                 for seg_start, seg_end, spk in asr_units:
                     with JOB_CANCEL_LOCK:
@@ -2184,7 +2211,19 @@ def transcribe_video(job_id: str, video_path: Path, payload: dict[str, Any]) -> 
                     if len(chunk_audio) < sample_rate * 0.1:
                         continue
                     if use_qwen:
-                        text = qwen_transcribe_chunk(chunk_audio, sv_language)
+                        qwen_failed = False
+                        try:
+                            text = qwen_transcribe_chunk(chunk_audio, sv_language)
+                        except Exception:
+                            text, qwen_failed = "", True
+                        # 兜底：Qwen 崩溃或该段疑似幻觉时，改用 SenseVoice 识别这一段
+                        if recognizer is not None and (qwen_failed or asr_text_is_garbage(text, sv_language)):
+                            stream = recognizer.create_stream()
+                            stream.accept_waveform(sample_rate, chunk_audio)
+                            with ASR_INFERENCE_LOCK:
+                                recognizer.decode_stream(stream)
+                            text = stream.result.text.strip()
+                            qwen_fallbacks += 1
                     else:
                         stream = recognizer.create_stream()
                         stream.accept_waveform(sample_rate, chunk_audio)
@@ -2199,6 +2238,8 @@ def transcribe_video(job_id: str, video_path: Path, payload: dict[str, Any]) -> 
                         index += 1
                         if index % 4 == 0:
                             update_job(job_id, stage=f"转写中：已识别 {index} 段", percent=min(97, 90 + index * 0.2))
+                if use_qwen and qwen_fallbacks:
+                    append_log(job_id, f"Qwen 有 {qwen_fallbacks} 段疑似幻觉，已用 SenseVoice 兜底")
                 completed = True
             finally:
                 Path(tmp_wav_path).unlink(missing_ok=True)
