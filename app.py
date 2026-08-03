@@ -134,9 +134,9 @@ def whisper_engine() -> str:
 SENSE_VOICE_MODEL_FILE = "model.int8.onnx"  # int8 量化版，~230MB，速度更快
 SILERO_VAD_MODEL = BASE_DIR / "models" / "silero_vad.onnx"
 
-# ── 转写引擎：sensevoice(默认,快) / qwen3(更准,慢, LLM-based) ──
+# ── 转写引擎：qwen3(默认,更准,慢, LLM-based) / sensevoice(快) ──
 ASR_ENGINES = {"sensevoice", "qwen3"}
-DEFAULT_ASR_ENGINE = "sensevoice"
+DEFAULT_ASR_ENGINE = "qwen3"
 ASR_CONTEXT_MAX = 500  # 背景提示最大长度，避免撑爆 prompt
 QWEN_ASR_MODEL_DIR = BASE_DIR / "models" / "qwen3-asr-0.6b-hf"
 QWEN_ASR_LOCK = threading.Lock()

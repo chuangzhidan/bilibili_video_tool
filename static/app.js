@@ -442,7 +442,7 @@ async function startSelectedBatch() {
     if (pendingBatch.kind === "local") {
       const formData = new FormData();
       formData.append("modelSize", pendingBatch.payload.modelSize);
-      formData.append("asrEngine", pendingBatch.payload.asrEngine || "sensevoice");
+      formData.append("asrEngine", pendingBatch.payload.asrEngine || "qwen3");
       formData.append("asrContext", pendingBatch.payload.asrContext || "");
       formData.append("language", pendingBatch.payload.language);
       formData.append("outputFormats", JSON.stringify(pendingBatch.payload.outputFormats));
@@ -850,7 +850,7 @@ form.addEventListener("submit", async (event) => {
       const diarizeOpts = selectedDiarizeOptions();
       const localPayload = {
         modelSize: document.querySelector("#modelSize").value,
-        asrEngine: document.querySelector("#asrEngine")?.value || "sensevoice",
+        asrEngine: document.querySelector("#asrEngine")?.value || "qwen3",
         asrContext: document.querySelector("#asrContext")?.value || "",
         language: document.querySelector("#language").value,
         outputFormats,
@@ -878,7 +878,7 @@ form.addEventListener("submit", async (event) => {
       const formData = new FormData();
       formData.append("file", file, file.webkitRelativePath || file.name);
       formData.append("modelSize", document.querySelector("#modelSize").value);
-      formData.append("asrEngine", document.querySelector("#asrEngine")?.value || "sensevoice");
+      formData.append("asrEngine", document.querySelector("#asrEngine")?.value || "qwen3");
       formData.append("asrContext", document.querySelector("#asrContext")?.value || "");
       formData.append("language", document.querySelector("#language").value);
       formData.append("outputFormats", JSON.stringify(outputFormats));
@@ -903,7 +903,7 @@ form.addEventListener("submit", async (event) => {
         cookiesBrowser: document.querySelector("#cookiesBrowser").value,
         transcribe: mode === "transcribe",
         modelSize: document.querySelector("#modelSize").value,
-        asrEngine: document.querySelector("#asrEngine")?.value || "sensevoice",
+        asrEngine: document.querySelector("#asrEngine")?.value || "qwen3",
         asrContext: document.querySelector("#asrContext")?.value || "",
         language: document.querySelector("#language").value,
         outputFormats: mode === "transcribe" ? selectedOutputFormats() : undefined,
