@@ -8,13 +8,15 @@
 
 > 一个**完全本地化、离线、隐私安全**的网络视频下载 + 语音转写工具：单文件 Python（约 3000 行）实现 Web 服务 + 视频下载 + AI 语音转写全链路，全程 CPU、数据不出本机。
 
-**核心技术栈**：Python · sherpa-onnx（ONNX 推理）· SenseVoice / Silero VAD / pyannote · yt-dlp · ffmpeg · 原生 HTTP 服务 + 前端
+**核心技术栈**：Python · sherpa-onnx（ONNX 推理）· SenseVoice / Qwen3-ASR（Transformers · Apple MPS）/ Silero VAD / pyannote · yt-dlp · ffmpeg · 原生 HTTP 服务 + 前端
 
 要点（含量化数据）：
 
-- **离线语音转写流水线**：用 sherpa-onnx 运行 ONNX 模型，串起 **VAD（Silero）→ ASR（阿里 SenseVoice，int8 量化）→ 可选说话人分离（pyannote 分割 + 3D‑Speaker 声纹）**，全离线、CPU 即可、约 40× 实时速度。
+- **离线语音转写流水线**：用 sherpa-onnx 运行 ONNX 模型，串起 **VAD（Silero）→ ASR（默认 Qwen3-ASR，可切 SenseVoice int8）→ 可选说话人分离（pyannote 分割 + 3D‑Speaker 声纹）**，全离线；SenseVoice 走 CPU 约 40× 实时，Qwen3-ASR 走 Apple MPS、更准。
 
 - **转写性能与准确率优化（工程亮点）**：通过编写**对比单元测试**定位到"VAD 分段被过度合并成数百秒巨块"导致 SenseVoice 又慢又错；提出**分段限长（≤28s）+ 能量最低点切分 + 语音起点 padding** 三项优化。实测同一 15 分钟视频：转写耗时 **38s → 10s（约 3.7× 加速）**、识别错误**减少约 4 倍**，并解决开头/边界丢字问题。
+
+- **可选 LLM 语音识别 + 背景提示偏置（准确率亮点）**：接入 **Qwen3-ASR-0.6B**（LLM-based，Apple MPS 推理）作为默认高准引擎，对生僻同音词明显更强；并支持把"主题 / 专业词汇"注入模型 **system prompt 做上下文偏置**，实测把误识的"磁性赛道"修正回原词"雌劲赛道"。某段跑偏（幻觉）或崩溃时用轻量的 **`asr_text_is_garbage` 检测 + 自动回退 SenseVoice** 兜底。
 
 - **说话人分离**：基于 sherpa-onnx 离线 diarization，设计"**先分离得到说话人时间轴，再把语音段按说话人轮次细分后逐段识别**"，保证每个识别片段单一说话人、避免文字串台；自动/手动指定人数、阈值调优、模型缺失时优雅降级。
 
@@ -22,7 +24,7 @@
 
 - **多格式产物**：一次转写输出 **带时间戳 TXT / SRT 字幕 / 纯文本 / Markdown / Word / PDF**；Word 字体字号可配置并正确处理中文（eastAsia rFonts）；产物与源视频同目录同名。
 
-- **工程化**：多任务**线程池并发** + 队列调度、任务取消、**实时进度轮询 + 断线自动重连**、批量结果合并成总文档、多引擎（SenseVoice / faster‑whisper / mlx‑whisper）自动降级。
+- **工程化**：多任务**线程池并发** + 队列调度、任务取消、**实时进度轮询 + 断线自动重连**、批量结果合并成总文档、多引擎（Qwen3-ASR / SenseVoice / faster‑whisper / mlx‑whisper）自动降级。
 
 ---
 
@@ -34,7 +36,7 @@
                 ┌──────────┴──────────┐
                 ▼                     ▼
           视频下载模块            语音转写模块
-          (yt-dlp/ffmpeg)   (VAD + SenseVoice + 可选说话人分离)
+          (yt-dlp/ffmpeg)   (VAD + Qwen3-ASR/SenseVoice + 可选说话人分离)
                 │                     │
                 ▼                     ▼
           downloads/          与视频同目录的文字文件
@@ -140,7 +142,7 @@ def _vad_segment_audio(audio_float32, sample_rate=16000):
 
 ### 它解决什么问题？
 
-把人说的话变成文字。本项目支持多个引擎，**默认使用阿里 SenseVoice**。
+把人说的话变成文字。本项目支持多个引擎，**默认使用 Qwen3-ASR（更准），也可在前端切回阿里 SenseVoice（更快）**。下面先讲 SenseVoice（流水线基础），再讲 Qwen3-ASR 与"背景提示"。
 
 ### 用了什么模型？
 
@@ -197,6 +199,29 @@ for seg_start, seg_end in speech_regions:
 | **ITN (逆文本正则化)** | 把口语化的数字/日期变成书面形式，如"二零二四年"→"2024年" |
 | **线程锁 (Lock)** | 多个任务同时转写时，模型推理不能并行，用锁排队，防止内存冲突 |
 
+### 双引擎：SenseVoice（快） vs Qwen3-ASR（准）
+
+SenseVoice 是**非自回归**的 CTC 模型：一把出结果、快、不会重复，但遇到**生僻同音词**只能猜发音最接近的常用字（如把"雌劲/雄劲"听成"磁性"、"四两拨千斤"听成"饲养霍青金"）。
+
+Qwen3-ASR-0.6B 是**LLM-based**（自回归解码）语音识别，语义理解更强，同样的音频能正确输出"雌劲/雄劲/四两拨千斤"。代价是慢（Apple MPS 上约 4× 实时，SenseVoice 约 40×）、且长音频偶尔会**跑偏/重复**（幻觉）。两者**共用同一套 VAD 切块**，只是逐段识别时二选一。
+
+**背景提示（context 注入）** —— Qwen 的杀手锏：把视频主题和易错术语塞进 system prompt，模型就会朝这些词偏置。这是修生僻词的唯一有效办法（缩短切片、换 dtype 都没用，实测验证过）。
+
+```python
+# 文件: app.py —— qwen_transcribe_chunk()，context 非空时手动拼 system prompt
+if ctx:
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": ctx}]},  # 背景/术语
+        {"role": "user",   "content": [{"type": "audio", "audio": audio_chunk}]},
+    ]
+    inputs = proc.apply_chat_template(messages, tokenize=True,
+                                      add_generation_prompt=True, return_dict=True)
+else:  # 不填提示：走官方封装，仅锁定语言以抑制幻觉
+    inputs = proc.apply_transcription_request(audio=audio_chunk, language=language)
+# 实测：填入"术语：雌劲、雄劲" 后，"磁性赛道…磁性竞争" → "雌劲赛道…雌劲竞争"
+```
+
+**幻觉兜底** —— Qwen 某段跑偏时不能污染整篇。用一个零成本的规则检测器 `asr_text_is_garbage()`（命中：单字符重复≥4次、中文里冒出韩/日文假名、几乎全是拉丁字母、某词重复≥4次），命中或该段推理抛异常时，**这一段改用 SenseVoice 重识别**，并统计回退次数写进日志。默认引擎虽是 Qwen，但只要它没跑偏，SenseVoice 只在需要时被调用。
 
 ---
 
@@ -382,16 +407,11 @@ models/
 
 ## 八、引擎优先级
 
-项目支持多个语音识别引擎，按优先级尝试：
-
-```python
-# app.py 第 111 行
-def whisper_engine():
-    return os.environ.get("WHISPER_ENGINE", "sensevoice")
-```
+前端"转写引擎"下拉框二选一，默认 **Qwen3-ASR**（`DEFAULT_ASR_ENGINE = "qwen3"`）。选中的引擎跑本地分块 ASR，失败/未就绪再降级到 Whisper 系：
 
 ```
-sensevoice  ──▶  SenseVoice (本地 ONNX，默认，最快最准)
+qwen3       ──▶  Qwen3-ASR-0.6B (LLM-based，Apple MPS，默认，更准；模型缺失则退回 SenseVoice)
+sensevoice  ──▶  SenseVoice (本地 ONNX，最快，Qwen 幻觉段的兜底引擎)
      ↓ 失败
 faster-whisper ──▶  Faster-Whisper (CTranslate2 加速版 Whisper)
      ↓ 失败
@@ -399,6 +419,8 @@ openai-whisper ──▶  原版 OpenAI Whisper (PyTorch，最慢)
      ↓ 显式指定
 mlx-whisper ──▶  MLX Whisper (Apple Silicon 加速，需联网下载模型)
 ```
+
+> `use_qwen = asrEngine == "qwen3" and qwen_asr_ready()`：选了 Qwen 但没下载模型时 `use_qwen=False`，自动落到 SenseVoice，不会报错。`WHISPER_ENGINE` 环境变量仍控制上面的 Whisper 系降级链。
 
 
 ---
@@ -436,10 +458,10 @@ VAD 的**核心价值是"跳过非语音"**（静音/背景音乐），而不是
 - 说话人分离（分割 + 声纹）: 首次启用时由程序自动从 [k2-fsa/sherpa-onnx releases](https://github.com/k2-fsa/sherpa-onnx/releases) 下载（约 33MB）
 
 **Q: 需要 GPU 吗？**
-不需要。所有模型都是 ONNX 格式，在 CPU 上就很快。SenseVoice 在 CPU 上约 17 倍实时速度。
+SenseVoice / VAD / 说话人分离都是 ONNX，在 CPU 上就很快（SenseVoice 约 17 倍实时）。默认引擎 Qwen3-ASR 是 PyTorch 模型，会自动用 **Apple MPS（M 系芯片的 GPU）**，没有 MPS 时退回 CPU（会慢很多）。
 
 **Q: 识别准确率怎么样？**
-SenseVoice-Small 在中文上的准确率与 OpenAI Whisper-large-v3 持平或更优，但速度快 170 倍。
+SenseVoice-Small 在中文上与 OpenAI Whisper-large-v3 持平或更优、速度快 170 倍；**遇到生僻术语、背景音乐等难音频，Qwen3-ASR 明显更准**（能识别 SenseVoice 会听错的同音词），配合"背景提示"效果最好——代价是慢约 10 倍。
 
 **Q: 能识别英语/日语吗？**
 可以。通过前端选择语言参数即可（zh/en/ja/ko）。
@@ -448,7 +470,10 @@ SenseVoice-Small 在中文上的准确率与 OpenAI Whisper-large-v3 持平或�
 基于声纹聚类，对清晰的双人/多人对话效果不错；背景嘈杂、音色相近或频繁抢话时可能出错。用法：转写模式下勾选"区分说话人"，知道几个人就在"说话人数"里填、不确定就留空自动判定。输出会在每段前加"说话人N："。
 
 **Q: 界面上的"模型"下拉框（small/medium…）有用吗？**
-默认引擎是 SenseVoice，它是单一固定模型，**该下拉框对它不生效**。只有显式切换到 Whisper 系引擎（faster-whisper / mlx-whisper）时，模型大小才起作用。
+默认引擎 Qwen3-ASR 和 SenseVoice 都是单一固定模型，**该下拉框对它们不生效**。只有显式切换到 Whisper 系引擎（faster-whisper / mlx-whisper）时，模型大小才起作用。
+
+**Q: "背景提示 / 专业词汇"框怎么用？**
+转写模式下、"转写引擎"下拉框正下方的多行输入框，**仅 Qwen3-ASR 生效、可留空**。填视频主题和易错术语（如 `社交心理讲解，术语：雌劲、雄劲、雌雄同体`），Qwen 会朝这些词偏置，专治生僻同音词被听错。留空时按语言锁定正常识别。上限 500 字。
 
 **Q: 转写文件保存在哪？**
 与源视频**同一目录、同名**：下载的视频在 `downloads/`、本地上传在 `uploads/`、批量在各自批次文件夹。
