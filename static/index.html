@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>网络视频本地处理台</title>
-    <link rel="stylesheet" href="/static/styles.css?v=11" />
+    <link rel="stylesheet" href="/static/styles.css?v=12" />
   </head>
   <body>
     <main class="app-shell">
@@ -112,6 +112,11 @@
                   <option value="sensevoice" selected>SenseVoice（默认，快）</option>
                   <option value="qwen3">Qwen3-ASR（更准，较慢）</option>
                 </select>
+              </label>
+
+              <label class="field wide transcribe-only">
+                <span>背景提示 / 专业词汇（仅 Qwen 生效，可留空）</span>
+                <textarea id="asrContext" name="asrContext" rows="2" placeholder="填视频主题和易错术语，模型会朝这些词偏置。例：社交心理讲解，术语：雌劲、雄劲、雌雄同体、甲方、乙方"></textarea>
               </label>
 
               <label class="field transcribe-only">
@@ -281,6 +286,6 @@
       </section>
     </div>
 
-    <script src="/static/app.js?v=24" defer></script>
+    <script src="/static/app.js?v=25" defer></script>
   </body>
 </html>

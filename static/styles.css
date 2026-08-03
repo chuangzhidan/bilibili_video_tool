@@ -148,7 +148,8 @@ h2 {
 input[type="url"],
 input[type="text"],
 input[type="number"],
-select {
+select,
+textarea {
   width: 100%;
   min-height: 44px;
   border: 1px solid var(--line);
@@ -156,6 +157,13 @@ select {
   background: #fbfdfc;
   color: var(--ink);
   outline: none;
+}
+
+textarea {
+  padding: 10px 12px;
+  font: inherit;
+  line-height: 1.5;
+  resize: vertical;
 }
 
 .checkbox-field span {
