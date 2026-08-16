@@ -182,6 +182,50 @@ def asr_text_is_garbage(text: str, language: str = "zh") -> bool:
     return False
 
 
+# ── 中文数字逆文本正则化（ITN）：把"三十八/六十/百分之八十"→"38/60/80%"，对齐 SenseVoice(use_itn) 的数字风格 ──
+# Qwen3-ASR 是逐字转写、无内置 ITN，会把数字写成汉字；这里做保守后处理。
+_ITN_SIMPLE = "零〇一二三四五六七八九两"   # 无位值的个位数字
+_ITN_PLACE = "十百千万亿"                    # 位值字，出现即基本是真实数字
+_ITN_ALL = _ITN_SIMPLE + _ITN_PLACE
+_ITN_RUN = re.compile(rf"[{_ITN_ALL}](?:[{_ITN_ALL}点]*[{_ITN_ALL}])?")
+_ITN_PCT = re.compile(rf"百分之([{_ITN_ALL}点]+)")
+_ITN_DIGIT = {"零": "0", "〇": "0", "一": "1", "二": "2", "三": "3", "四": "4",
+              "五": "5", "六": "6", "七": "7", "八": "8", "九": "9"}
+
+
+def _cn2an_or_none(s: str) -> str | None:
+    try:
+        import cn2an  # type: ignore
+        return str(cn2an.cn2an(s, "smart"))
+    except Exception:
+        return None
+
+
+def chinese_number_itn(text: str) -> str:
+    """中文数字→阿拉伯数字。保守策略避免误伤成语/约数：
+    只转"含位值(十/百/千/万/亿)的数字串"或"含零/≥4位的纯数字串(年份/序列号)"；
+    跳过单字(十分/九折)与"七八/三四/四两"这类约数。cn2an 缺失时原样返回。"""
+    if not text or not module_exists("cn2an"):
+        return text
+
+    def _conv(m: "re.Match[str]") -> str:
+        s = m.group(0)
+        if len(s) < 2:
+            return s
+        if any(c in _ITN_PLACE for c in s):          # 含位值：三十八/六十/两百 → cn2an
+            d = _cn2an_or_none(s)
+            return d if d is not None else s
+        if ("零" in s or "〇" in s or len(s) >= 4) and all(c in _ITN_DIGIT for c in s):
+            return "".join(_ITN_DIGIT[c] for c in s)  # 纯数字串：二零二四 → 2024
+        return s                                       # 七八/三四/四两 等约数保持不变
+
+    def _pct(m: "re.Match[str]") -> str:
+        d = _cn2an_or_none(m.group(1))
+        return f"{d}%" if d is not None else m.group(0)
+
+    return _ITN_RUN.sub(_conv, _ITN_PCT.sub(_pct, text))
+
+
 def get_qwen_asr() -> Any:
     """懒加载并缓存 Qwen3-ASR（首次加载较慢、占内存~1.5GB）。"""
     with QWEN_ASR_LOCK:
@@ -2235,6 +2279,7 @@ def transcribe_video(job_id: str, video_path: Path, payload: dict[str, Any]) -> 
                         qwen_failed = False
                         try:
                             text = qwen_transcribe_chunk(chunk_audio, sv_language, asr_context)
+                            text = chinese_number_itn(text)  # Qwen 无内置 ITN，数字口语→阿拉伯，对齐 SenseVoice
                         except Exception:
                             text, qwen_failed = "", True
                         # 兜底：Qwen 崩溃或该段疑似幻觉时，改用 SenseVoice 识别这一段
